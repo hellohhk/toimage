@@ -25,6 +25,7 @@ from app.modules.admin.configs.secure_schemas import (
     ZpaySecureConfigUpdateRequest,
 )
 from app.modules.admin.models import AdminUser, AppConfig
+from app.modules.auth.security import generate_code
 
 SMTP_CONFIG_KEY = "smtp"
 IMAGE_MODEL_CONFIG_KEY = "image_model"
@@ -479,7 +480,7 @@ class AdminSecureConfigService:
         mailer = SmtpMailer(SmtpRuntimeConfig.from_internal(runtime))
         mailer.send_verification_code(
             to_email=to_email,
-            code="000000",
+            code=generate_code(),
             minutes=10,
         )
         return SecureConfigTestResponse(ok=True)

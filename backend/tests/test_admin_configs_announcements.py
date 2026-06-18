@@ -330,7 +330,10 @@ class TestAdminSecureConfigService:
         service = AdminSecureConfigService(session)
         service._get_config = AsyncMock(return_value=None)
 
-        with pytest.raises(Exception) as exc_info:
+        with (
+            patch("app.modules.admin.configs.secure_service.has_config_encryption_key", return_value=False),
+            pytest.raises(Exception) as exc_info,
+        ):
             await service.update_smtp(
                 data=SmtpSecureConfigUpdateRequest(
                     enabled=True,
@@ -407,14 +410,17 @@ class TestAdminSecureConfigService:
             )
         )
 
-        with patch("app.modules.admin.configs.secure_mail.SmtpMailer.send_verification_code") as mock_send:
+        with (
+            patch("app.modules.admin.configs.secure_service.generate_code", return_value="123456"),
+            patch("app.modules.admin.configs.secure_mail.SmtpMailer.send_verification_code") as mock_send,
+        ):
             response = await service.test_smtp(to_email="target@example.com")
 
         assert response.ok is True
         service.get_smtp_internal.assert_awaited_once()
         mock_send.assert_called_once_with(
             to_email="target@example.com",
-            code="000000",
+            code="123456",
             minutes=10,
         )
 
@@ -427,7 +433,10 @@ class TestAdminSecureConfigService:
         service = AdminSecureConfigService(session)
         service._get_config = AsyncMock(return_value=None)
 
-        with pytest.raises(Exception) as exc_info:
+        with (
+            patch("app.modules.admin.configs.secure_service.has_config_encryption_key", return_value=False),
+            pytest.raises(Exception) as exc_info,
+        ):
             await service.update_image_model(
                 data=ImageModelSecureConfigUpdateRequest(
                     enabled=True,
