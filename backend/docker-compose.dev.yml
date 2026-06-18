@@ -1,0 +1,162 @@
+# ─── Development overrides ───────────────────────────────────────────────────────
+# Use together with the base: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# Features:
+#   - Source code mounted as volume (hot reload)
+#   - uvicorn with --reload
+#   - Exposed ports for debugging
+#   - No restart policy (stop when you stop it)
+#   - Source code and venv excluded from build context
+
+services:
+
+  admin-dev:
+    profiles: ["admin-dev"]
+    image: node:22-alpine
+    container_name: image-ai-admin-dev
+    working_dir: /app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    volumes:
+      - ../admin:/app
+      - admin_node_modules:/app/node_modules
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000/v1
+    ports:
+      - "5173:5173"
+    restart: "no"
+
+  api:
+    profiles: ["dev", "admin-dev"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Exclude heavy dirs from build for faster rebuilds
+      cache_from:
+        - image-ai-backend:dev-cache
+    image: image-ai-backend:dev
+    volumes:
+      # Mount source code live (overrides what was COPY'd in Dockerfile)
+      - .:/app
+      # Mount pip cache to speed up rebuilds
+      - pip_cache:/root/.cache/pip
+    entrypoint: []
+    command: sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app --reload-dir /app/app --log-level debug"
+    environment:
+      APP_ENV: development
+      DEBUG: "true"
+      LOG_LEVEL: DEBUG
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-dev-admin-jwt-secret-change-me}
+      ADMIN_JWT_EXPIRE_MINUTES: ${ADMIN_JWT_EXPIRE_MINUTES:-720}
+      USER_JWT_SECRET: ${USER_JWT_SECRET:-dev-user-jwt-secret-change-me}
+      USER_ACCESS_TOKEN_EXPIRE_MINUTES: ${USER_ACCESS_TOKEN_EXPIRE_MINUTES:-120}
+      USER_REFRESH_TOKEN_EXPIRE_DAYS: ${USER_REFRESH_TOKEN_EXPIRE_DAYS:-30}
+      SMS_PROVIDER: ${SMS_PROVIDER:-mock}
+      SMS_CODE_EXPIRE_MINUTES: ${SMS_CODE_EXPIRE_MINUTES:-5}
+      SMS_CODE_RESEND_INTERVAL_SECONDS: ${SMS_CODE_RESEND_INTERVAL_SECONDS:-60}
+      NEW_USER_BONUS_CREDITS: ${NEW_USER_BONUS_CREDITS:-0}
+      ALIYUN_SMS_ACCESS_KEY_ID: ${ALIYUN_SMS_ACCESS_KEY_ID:-}
+      ALIYUN_SMS_ACCESS_KEY_SECRET: ${ALIYUN_SMS_ACCESS_KEY_SECRET:-}
+      ALIYUN_SMS_SIGN_NAME: ${ALIYUN_SMS_SIGN_NAME:-}
+      ALIYUN_SMS_TEMPLATE_CODE: ${ALIYUN_SMS_TEMPLATE_CODE:-}
+      ALIYUN_SMS_REGION_ID: ${ALIYUN_SMS_REGION_ID:-cn-hangzhou}
+      ALIYUN_SMS_ENDPOINT: ${ALIYUN_SMS_ENDPOINT:-dysmsapi.aliyuncs.com}
+      ENABLED_PAYMENT_PLATFORMS: android
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/image_app
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: image_app
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_IMAGE_MODEL: ${OPENAI_IMAGE_MODEL:-gpt-image-2}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-image-app}
+      R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-}
+      CORS_ORIGINS: http://localhost:3000,http://localhost:5173,http://localhost:8000
+    restart: "no"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # Disable healthcheck in dev — uvicorn --reload causes frequent restarts
+      disable: true
+
+  worker:
+    profiles: ["dev"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: image-ai-backend:dev
+    volumes:
+      - .:/app
+      - pip_cache:/root/.cache/pip
+    entrypoint: []
+    command: celery -A app.workers.celery_app worker --loglevel=DEBUG --concurrency=1 --max-tasks-per-child=10
+    environment:
+      APP_ENV: development
+      DEBUG: "true"
+      LOG_LEVEL: DEBUG
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/image_app
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: image_app
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-dev-admin-jwt-secret-change-me}
+      ADMIN_JWT_EXPIRE_MINUTES: ${ADMIN_JWT_EXPIRE_MINUTES:-720}
+      USER_JWT_SECRET: ${USER_JWT_SECRET:-dev-user-jwt-secret-change-me}
+      USER_ACCESS_TOKEN_EXPIRE_MINUTES: ${USER_ACCESS_TOKEN_EXPIRE_MINUTES:-120}
+      USER_REFRESH_TOKEN_EXPIRE_DAYS: ${USER_REFRESH_TOKEN_EXPIRE_DAYS:-30}
+      SMS_PROVIDER: ${SMS_PROVIDER:-mock}
+      SMS_CODE_EXPIRE_MINUTES: ${SMS_CODE_EXPIRE_MINUTES:-5}
+      SMS_CODE_RESEND_INTERVAL_SECONDS: ${SMS_CODE_RESEND_INTERVAL_SECONDS:-60}
+      NEW_USER_BONUS_CREDITS: ${NEW_USER_BONUS_CREDITS:-0}
+      ALIYUN_SMS_ACCESS_KEY_ID: ${ALIYUN_SMS_ACCESS_KEY_ID:-}
+      ALIYUN_SMS_ACCESS_KEY_SECRET: ${ALIYUN_SMS_ACCESS_KEY_SECRET:-}
+      ALIYUN_SMS_SIGN_NAME: ${ALIYUN_SMS_SIGN_NAME:-}
+      ALIYUN_SMS_TEMPLATE_CODE: ${ALIYUN_SMS_TEMPLATE_CODE:-}
+      ALIYUN_SMS_REGION_ID: ${ALIYUN_SMS_REGION_ID:-cn-hangzhou}
+      ALIYUN_SMS_ENDPOINT: ${ALIYUN_SMS_ENDPOINT:-dysmsapi.aliyuncs.com}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_IMAGE_MODEL: ${OPENAI_IMAGE_MODEL:-gpt-image-2}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-image-app}
+      R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-}
+    restart: "no"
+
+  postgres:
+    profiles: ["dev", "admin-dev"]
+    environment:
+      POSTGRES_DB: image_app
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+
+  redis:
+    profiles: ["dev", "admin-dev"]
+    ports:
+      - "6379:6379"
+
+  migrate:
+    profiles: ["dev", "migration"]
+    restart: "no"
+
+  seed:
+    profiles: ["dev", "seed"]
+    restart: "no"
+
+volumes:
+  pip_cache:
+  admin_node_modules:

@@ -1,0 +1,46 @@
+# Web Framework
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+python-multipart==0.0.12
+
+# Database
+sqlalchemy[asyncio]==2.0.35
+psycopg2-binary==2.9.9
+alembic==1.13.3
+asyncpg==0.30.0
+
+# Pydantic
+pydantic==2.9.2
+pydantic-settings==2.5.2
+email-validator==2.2.0
+
+# Redis & Celery
+redis==5.1.1
+celery==5.4.0
+
+# Cloudflare R2 / S3 Compatible
+boto3==1.35.64
+
+# OpenAI
+openai==1.54.5
+
+# Alibaba Cloud SMS
+alibabacloud_dysmsapi20170525==4.5.1
+alibabacloud_credentials==1.0.9
+
+# Supabase
+supabase==2.9.0
+httpx==0.27.2
+
+# Utils
+python-dotenv==1.0.1
+pillow==11.0.0
+opencv-python-headless==4.10.0.84
+aiofiles==24.1.0
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+
+# Testing
+pytest==8.3.3
+pytest-asyncio==0.24.0
+httpx==0.27.2

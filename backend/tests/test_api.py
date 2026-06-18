@@ -1,0 +1,928 @@
+"""
+Comprehensive API tests for the FastAPI backend.
+
+Run with: pytest tests/test_api.py -v
+
+Covers:
+  1. /health
+  2. User auth (missing token, invalid token, valid token)
+  3. POST /v1/assets/upload-url
+  4. POST /v1/assets/confirm
+  5. POST /v1/jobs/text-to-image
+  6. POST /v1/jobs/edit-image
+  7. Insufficient credits → 402
+  8. Correct billing deduction on job creation
+  9. Job failure → refund
+ 10. Cross-user isolation (assets, jobs)
+"""
+
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from io import BytesIO
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from PIL import Image
+
+from app.main import app
+from app.modules.auth.dependencies import get_current_user_id
+from tests.conftest import (
+    client,
+    auth_a,
+    auth_b,
+    token_a,
+    token_b,
+    user_a_id,
+    user_b_id,
+    mock_user,
+    mock_wallet,
+    mock_subscription,
+    mock_asset,
+    mock_job,
+)
+from app.modules.billing.service import EntitlementResult
+
+
+@pytest.fixture(autouse=True)
+def _skip_user_ban_lookup():
+    with patch("app.modules.jobs.service.JobService._ensure_user_not_banned", new_callable=AsyncMock) as mock:
+        mock.return_value = None
+        yield
+
+
+def _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG") -> bytes:
+    image = Image.new(mode, size, (255, 255, 255, 255) if mode == "RGBA" else (255, 255, 255))
+    buffer = BytesIO()
+    image.save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+@contextmanager
+def _authenticated_as(user_id: uuid.UUID):
+    previous = app.dependency_overrides.get(get_current_user_id)
+    app.dependency_overrides[get_current_user_id] = lambda: user_id
+    try:
+        yield
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_current_user_id, None)
+        else:
+            app.dependency_overrides[get_current_user_id] = previous
+
+
+# ─── 1. Health ────────────────────────────────────────────────────────────────
+
+class TestHealth:
+    def test_health_returns_200(self, client):
+        response = client.get("/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "healthy"
+        assert "timestamp" in data
+        assert "environment" in data
+
+
+# ─── 2. User Auth ─────────────────────────────────────────────────────────────
+
+class TestAuth:
+    def test_missing_auth_returns_401(self, client):
+        response = client.get("/v1/me")
+        assert response.status_code == 401
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "USER_UNAUTHORIZED"
+
+    def test_invalid_token_returns_401(self, client):
+        response = client.get("/v1/me", headers={"Authorization": "Bearer invalid.token"})
+        assert response.status_code == 401
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "USER_UNAUTHORIZED"
+
+    def test_valid_token_returns_user(self, client, auth_a, user_a_id):
+        mock_billing_repo = AsyncMock()
+        mock_billing_repo.create_wallet_if_not_exists = AsyncMock(return_value=mock_wallet(balance=0))
+        mock_billing_repo.get_active_subscription = AsyncMock(return_value=None)
+
+        with patch("app.modules.users.router.BillingRepository", return_value=mock_billing_repo):
+            response = client.get("/v1/me", headers=auth_a)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        # /v1/me wraps user data inside {"success": true, "data": {...}}
+        assert data["data"]["id"] == str(user_a_id)
+
+
+# ─── 3. Assets — upload-url ──────────────────────────────────────────────────
+
+class TestAssetsUploadUrl:
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_upload_url_returns_presigned_url(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        mock_repo = AsyncMock()
+        mock_repo.create_asset = AsyncMock(
+            return_value=MagicMock(id=asset_id)
+        )
+        mock_r2.generate_storage_key.return_value = f"users/{user_a_id}/{asset_id}/original/test.png"
+        mock_r2.generate_upload_url.return_value = "https://r2.example.com/presigned-put"
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/upload-url",
+                json={
+                    "type": "original",
+                    "mime_type": "image/png",
+                    "file_size": 2048000,
+                    "filename": "test.png",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 200, response.json()
+        data = response.json()["data"]
+        assert "upload_url" in data
+        assert "asset_id" in data
+        assert "storage_key" in data
+        assert data["asset_id"] == str(asset_id)
+
+    def test_upload_url_rejects_unsupported_mime(self, client, auth_a):
+        response = client.post(
+            "/v1/assets/upload-url",
+            json={
+                "type": "original",
+                "mime_type": "image/gif",
+                "file_size": 1024,
+                "filename": "x.gif",
+            },
+            headers=auth_a,
+        )
+        assert response.status_code == 422
+
+
+# ─── 4. Assets — confirm ───────────────────────────────────────────────────
+
+class TestAssetsConfirm:
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_confirm_returns_public_url(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        public_url = f"https://cdn.example.com/users/{user_a_id}/{asset_id}/original/test.png"
+        mock_asset = MagicMock()
+        mock_asset.id = asset_id
+        mock_asset.storage_key = f"users/{user_a_id}/original/{asset_id}.png"
+
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=mock_asset)
+        mock_repo.update = AsyncMock(return_value=MagicMock(id=asset_id))
+        mock_r2.object_exists.return_value = True
+        mock_r2.get_public_url.return_value = public_url
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/confirm",
+                json={
+                    "asset_id": str(asset_id),
+                    "width": 1024,
+                    "height": 1024,
+                    "checksum": "abc123",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 200, response.json()
+        data = response.json()["data"]
+        assert data["asset_id"] == str(asset_id)
+        assert data["public_url"] == public_url
+
+    @patch("app.modules.assets.service.AssetRepository")
+    def test_confirm_asset_not_found_returns_404(
+        self, mock_asset_repo_cls, client, auth_a
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=None)
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/confirm",
+                json={
+                    "asset_id": str(uuid.uuid4()),
+                    "width": 1024,
+                    "height": 1024,
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 404
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "ASSET_NOT_FOUND"
+
+
+# ─── 10. Cross-user isolation ────────────────────────────────────────────────
+
+class TestUserIsolation:
+    @patch("app.modules.assets.service.AssetRepository")
+    def test_user_cannot_access_other_users_asset(
+        self, mock_asset_repo_cls, client, auth_a, auth_b, user_a_id, user_b_id
+    ):
+        """Asset belonging to user_a returns 404 for user_b."""
+        asset_id = uuid.uuid4()
+        mock_repo = AsyncMock()
+        # Asset belongs to user_a, not user_b
+        mock_repo.get_user_asset = AsyncMock(return_value=None)
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.get(f"/v1/assets/{asset_id}", headers=auth_b)
+
+        assert response.status_code == 404
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "ASSET_NOT_FOUND"
+
+    @patch("app.modules.jobs.service.JobRepository")
+    def test_user_cannot_access_other_users_job(
+        self, mock_job_repo_cls, client, auth_a, auth_b, user_a_id, user_b_id
+    ):
+        """Job belonging to user_a returns 404 for user_b."""
+        job_id = uuid.uuid4()
+        mock_repo = AsyncMock()
+        # get_user_job returns None when job belongs to a different user
+        mock_repo.get_user_job = AsyncMock(return_value=None)
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_repo):
+            response = client.get(f"/v1/jobs/{job_id}", headers=auth_b)
+
+        assert response.status_code == 404
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "JOB_NOT_FOUND"
+
+
+# ─── 5. Jobs — text-to-image ────────────────────────────────────────────────
+
+class TestTextToImage:
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingRepository")
+    @patch("app.modules.jobs.service.BillingService")
+    def test_text_to_image_creates_job_and_deducts_billing(
+        self,
+        mock_billing_svc_cls,
+        mock_billing_repo_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Job is created with billing deducted and Celery task dispatched."""
+        job_id = uuid.uuid4()
+        task_id = "celery-task-abc123"
+
+        # Mock billing — user has 10 credits, deducts 2
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=2,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=2,
+            )
+        )
+        mock_billing_repo = AsyncMock()
+        mock_billing_repo.get_wallet = AsyncMock(return_value=MagicMock(balance=8))
+
+        # Mock job repo
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="queued",
+            cost=2,
+            credits_used=2,
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+
+        # Mock asset repo (no assets needed for text-to-image)
+        mock_asset_repo = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc), \
+             patch("app.workers.image_tasks.text_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/text-to-image",
+                json={
+                    "prompt": "a beautiful sunset over mountains",
+                    "result_count": 1,
+                    "quality": "high",
+                    "aspect_ratio": "16:9",
+                    "image_size": "1792x1024",
+                    "output_format": "png",
+                    "negative_prompt": "blurry, low quality",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()
+        assert data["success"] is True
+        assert data["data"]["type"] == "text_to_image"
+        assert data["data"]["credits_cost"] == 2
+        assert data["data"]["credits_used"] == 2
+
+        # Verify billing was consumed
+        mock_billing_svc.check_and_consume_for_job.assert_called_once()
+
+
+# ─── 6. Jobs — edit_image ───────────────────────────────────────────────────
+
+class TestEditImage:
+    def _asset(self, asset_id, user_id, *, type_="original", mime_type="image/png", file_size=1024):
+        asset = mock_asset(asset_id=asset_id, user_id=user_id, type_=type_, public_url=f"https://cdn.test/{asset_id}.png")
+        asset.mime_type = mime_type
+        asset.file_size = file_size
+        return asset
+
+    def _billing_service(self):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=1,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=1,
+            )
+        )
+        return mock_billing_svc
+
+    def test_edit_image_requires_auth(self, client):
+        response = client.post(
+            "/v1/jobs/edit-image",
+            json={
+                "prompt": "make the sky blue",
+                "image_asset_id": str(uuid.uuid4()),
+                "mask_asset_id": str(uuid.uuid4()),
+            },
+        )
+
+        assert response.status_code == 401
+
+    def test_edit_image_requires_existing_owned_assets(self, client, auth_a, user_a_id):
+        """edit_image fails with 400 if assets are missing or invisible."""
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[])
+        mock_job_repo = AsyncMock()
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService"):
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "original_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                    "result_count": 1,
+                    "quality": "standard",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400, response.json()
+        data = response.json()
+        assert data["success"] is False
+        assert "VALIDATION_ERROR" in data["error"]["code"]
+
+    def test_edit_image_rejects_other_users_image_asset(self, client, auth_a, user_a_id, user_b_id):
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        original = self._asset(original_id, user_b_id, type_="original")
+        mask = self._asset(mask_id, user_a_id, type_="mask")
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[original, mask])
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo):
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert "not owned" in response.json()["error"]["message"]
+
+    def test_edit_image_rejects_other_users_mask_asset(self, client, auth_a, user_a_id, user_b_id):
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        original = self._asset(original_id, user_a_id, type_="original")
+        mask = self._asset(mask_id, user_b_id, type_="mask")
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[original, mask])
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo):
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert "not owned" in response.json()["error"]["message"]
+
+    def test_edit_image_rejects_non_png_mask(self, client, auth_a, user_a_id):
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        original = self._asset(original_id, user_a_id, type_="original")
+        mask = self._asset(mask_id, user_a_id, type_="mask", mime_type="image/jpeg")
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[original, mask])
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.r2_storage") as mock_r2:
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert "PNG" in response.json()["error"]["message"]
+        mock_r2.download_bytes.assert_not_called()
+
+    def test_edit_image_rejects_mask_without_alpha(self, client, auth_a, user_a_id):
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        original_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+        mask_bytes = _image_bytes(size=(64, 64), mode="RGB", image_format="PNG")
+        original = self._asset(original_id, user_a_id, type_="original", file_size=len(original_bytes))
+        mask = self._asset(mask_id, user_a_id, type_="mask", file_size=len(mask_bytes))
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[original, mask])
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.r2_storage") as mock_r2:
+            mock_r2.download_bytes.side_effect = [original_bytes, mask_bytes]
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert "alpha" in response.json()["error"]["message"]
+
+    def test_edit_image_rejects_mismatched_mask_dimensions(self, client, auth_a, user_a_id):
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        original_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+        mask_bytes = _image_bytes(size=(32, 64), mode="RGBA", image_format="PNG")
+        original = self._asset(original_id, user_a_id, type_="original", file_size=len(original_bytes))
+        mask = self._asset(mask_id, user_a_id, type_="mask", file_size=len(mask_bytes))
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(return_value=[original, mask])
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.r2_storage") as mock_r2:
+            mock_r2.download_bytes.side_effect = [original_bytes, mask_bytes]
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert "dimensions" in response.json()["error"]["message"]
+
+    def test_edit_image_succeeds_with_valid_image_and_mask(self, client, auth_a, user_a_id):
+        """edit_image succeeds when user owns valid original and RGBA PNG mask assets."""
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        job_id = uuid.uuid4()
+        task_id = "celery-task-edit-456"
+        original_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+        mask_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                self._asset(original_id, user_a_id, type_="original", file_size=len(original_bytes)),
+                self._asset(mask_id, user_a_id, type_="mask", file_size=len(mask_bytes)),
+            ]
+        )
+
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="edit_image",
+            status="queued",
+        )
+        mock_job_repo = AsyncMock()
+
+        async def create_job(**kwargs):
+            created_job.extra_metadata = kwargs.get("metadata")
+            created_job.image_size = kwargs.get("image_size")
+            created_job.quality = kwargs.get("quality")
+            created_job.output_format = kwargs.get("output_format")
+            created_job.credits_cost = kwargs.get("credits_cost")
+            created_job.subscription_quota_used = kwargs.get("subscription_quota_used")
+            created_job.credits_used = kwargs.get("credits_used")
+            return created_job
+
+        mock_job_repo.create_job = AsyncMock(side_effect=create_job)
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+
+        with _authenticated_as(user_a_id), \
+             patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()), \
+             patch("app.modules.jobs.service.r2_storage") as mock_r2, \
+             patch("app.workers.image_tasks.edit_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+            mock_r2.download_bytes.side_effect = [original_bytes, mask_bytes]
+
+            response = client.post(
+                "/v1/jobs/edit-image",
+                json={
+                    "prompt": "make the sky blue",
+                    "image_asset_id": str(original_id),
+                    "mask_asset_id": str(mask_id),
+                    "result_count": 1,
+                    "quality": "medium",
+                    "size": "auto",
+                    "output_format": "png",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()
+        assert data["success"] is True
+        assert data["data"]["type"] == "edit_image"
+        assert data["data"]["metadata"]["image_asset_id"] == str(original_id)
+        assert data["data"]["metadata"]["mask_asset_id"] == str(mask_id)
+        assert data["data"]["metadata"]["edit_mode"] == "brush_mask"
+        assert data["data"]["metadata"]["quality"] == "medium"
+        assert data["data"]["metadata"]["size"] == "auto"
+        assert data["data"]["metadata"]["validation"]["mask_mode"] == "RGBA"
+        mock_job_repo.attach_asset_to_job.assert_any_await(
+            job_id=job_id,
+            asset_id=original_id,
+            role="input_image",
+            sort_order=0,
+        )
+        mock_job_repo.attach_asset_to_job.assert_any_await(
+            job_id=job_id,
+            asset_id=mask_id,
+            role="input_mask",
+            sort_order=1,
+        )
+        mock_task.delay.assert_called_once()
+
+
+# ─── 7. Insufficient credits ─────────────────────────────────────────────────
+
+class TestInsufficientCredits:
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingService")
+    def test_text_to_image_rejected_when_no_credits(
+        self,
+        mock_billing_svc_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Returns 402 when user has no subscription quota and no credits."""
+        from app.core.exceptions import AppException, INSUFFICIENT_CREDITS
+
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            side_effect=AppException(
+                INSUFFICIENT_CREDITS,
+                "Insufficient entitlements: need 2 credits, have 0",
+                status_code=402,
+            )
+        )
+
+        with patch("app.modules.jobs.service.JobRepository"), \
+             patch("app.modules.jobs.service.AssetRepository"), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc):
+            response = client.post(
+                "/v1/jobs/text-to-image",
+                json={
+                    "prompt": "a cat",
+                    "result_count": 1,
+                    "quality": "high",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 402
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "INSUFFICIENT_CREDITS"
+
+
+# ─── 8. Correct billing deduction ───────────────────────────────────────────
+
+class TestBillingDeduction:
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingService")
+    def test_subscription_quota_used_when_available(
+        self,
+        mock_billing_svc_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Subscription quota is deducted before credits when user has active subscription."""
+        job_id = uuid.uuid4()
+        task_id = "celery-task-sub-789"
+
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=2,
+                used_subscription=True,
+                subscription_quota_used=2,
+                credits_used=0,
+            )
+        )
+
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="queued",
+            cost=2,
+            sub_quota=2,
+            credits_used=0,
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc), \
+             patch("app.workers.image_tasks.text_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/text-to-image",
+                json={"prompt": "a dog", "result_count": 1, "quality": "high"},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()
+        assert data["data"]["subscription_quota_used"] == 2
+        assert data["data"]["credits_used"] == 0
+
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingService")
+    def test_credits_used_when_no_subscription(
+        self,
+        mock_billing_svc_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Credits are deducted when no subscription quota is available."""
+        job_id = uuid.uuid4()
+        task_id = "celery-task-credit-999"
+
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=4,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=4,
+            )
+        )
+
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="queued",
+            cost=4,
+            sub_quota=0,
+            credits_used=4,
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc), \
+             patch("app.workers.image_tasks.text_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/text-to-image",
+                json={
+                    "prompt": "a forest",
+                    "result_count": 2,   # 2 images = 2 credits × 2 (high quality) = 4
+                    "quality": "high",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()
+        assert data["data"]["credits_used"] == 4
+        assert data["data"]["subscription_quota_used"] == 0
+
+
+# ─── 9. Job failure → refund ────────────────────────────────────────────────
+
+class TestJobFailureRefund:
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingService")
+    def test_cancel_refunds_billed_job(
+        self,
+        mock_billing_svc_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Cancelling a queued job triggers a refund."""
+        job_id = uuid.uuid4()
+
+        # Original job state before cancel
+        pending_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="queued",
+            cost=2,
+            credits_used=2,
+        )
+        # Refunded job state after cancel
+        canceled_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="canceled",
+            cost=2,
+            credits_used=2,
+        )
+
+        mock_job_repo = AsyncMock()
+        async def get_user_job(*args, **kwargs):
+            return pending_job
+
+        mock_job_repo.get_user_job = AsyncMock(side_effect=get_user_job)
+        mock_job_repo.update_status = AsyncMock(return_value=canceled_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.refund_for_failed_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=0,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=2,
+            )
+        )
+
+        mock_asset_repo = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc):
+            response = client.post(f"/v1/jobs/{job_id}/cancel", headers=auth_a)
+
+        assert response.status_code == 200, response.json()
+        mock_billing_svc.refund_for_failed_job.assert_called_once_with(
+            user_id=user_a_id,
+            job_id=job_id,
+            job_subscription_quota_used=0,
+            job_credits_used=2,
+        )
+
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingService")
+    def test_cancel_already_succeeded_job_does_not_refund(
+        self,
+        mock_billing_svc_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        """Cancelling an already-succeeded job returns without refunding."""
+        job_id = uuid.uuid4()
+        succeeded_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="succeeded",
+        )
+
+        mock_job_repo = AsyncMock()
+        async def get_user_job(*args, **kwargs):
+            return succeeded_job
+
+        mock_job_repo.get_user_job = AsyncMock(side_effect=get_user_job)
+
+        mock_billing_svc = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository"), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc):
+            response = client.post(f"/v1/jobs/{job_id}/cancel", headers=auth_a)
+
+        assert response.status_code == 200
+        mock_billing_svc.refund_for_failed_job.assert_not_called()
+
+
+# ─── Bonus: estimate-cost ────────────────────────────────────────────────────
+
+class TestEstimateCost:
+    def test_estimate_cost_text_to_image(self, client):
+        response = client.get("/v1/jobs/estimate-cost?type=text_to_image&result_count=1&quality=high")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        assert data["data"]["estimated_cost"] == 2  # 1 × 1 × 2
+
+    def test_estimate_cost_multi_image_fusion(self, client):
+        response = client.get("/v1/jobs/estimate-cost?type=multi_image_fusion&result_count=2&quality=high")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["data"]["estimated_cost"] == 8  # 2 × 2 × 2
+
+    def test_estimate_cost_invalid_type(self, client):
+        response = client.get("/v1/jobs/estimate-cost?type=unknown_type")
+        assert response.status_code == 400
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_JOB_TYPE"

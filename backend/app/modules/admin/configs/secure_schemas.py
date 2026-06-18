@@ -1,0 +1,150 @@
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+_secure_config = ConfigDict(extra="forbid")
+
+
+class SmtpSecureConfigUpdateRequest(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool = False
+    host: str = Field(default="", max_length=512)
+    port: int = Field(default=465, ge=1, le=65535)
+    username: str = Field(default="", max_length=320)
+    password: str | None = Field(default=None, max_length=2048)
+    from_email: str = Field(default="", max_length=320)
+    from_name: str = Field(default="AI Image App", max_length=120)
+    use_tls: bool = False
+    use_ssl: bool = True
+    timeout_seconds: int = Field(default=10, ge=1, le=120)
+    code_subject: str = Field(default="你的验证码", max_length=200)
+    code_template: str = Field(default="你的验证码是：{{code}}，{{minutes}} 分钟内有效。", max_length=2000)
+
+
+class SmtpSecureConfigResponse(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    host: str
+    port: int
+    username: str
+    password_configured: bool
+    password_masked: str
+    from_email: str
+    from_name: str
+    use_tls: bool
+    use_ssl: bool
+    timeout_seconds: int
+    code_subject: str
+    code_template: str
+
+
+class SmtpInternalConfig(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    host: str
+    port: int
+    username: str
+    password: str
+    from_email: str
+    from_name: str
+    use_tls: bool
+    use_ssl: bool
+    timeout_seconds: int
+    code_subject: str
+    code_template: str
+
+
+class SmtpTestRequest(BaseModel):
+    model_config = _secure_config
+
+    to_email: EmailStr
+
+
+class SecureConfigTestResponse(BaseModel):
+    model_config = _secure_config
+
+    ok: bool = True
+
+
+class ImageModelSecureConfigUpdateRequest(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool = False
+    provider: str = Field(default="openai_compatible", max_length=80)
+    base_url: str = Field(default="", max_length=1024)
+    api_key: str | None = Field(default=None, max_length=2048)
+    model: str = Field(default="gpt-image-2", max_length=120)
+    timeout_seconds: int = Field(default=120, ge=1, le=600)
+
+
+class ImageModelSecureConfigResponse(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    provider: str
+    base_url: str
+    api_key_configured: bool
+    api_key_masked: str
+    model: str
+    timeout_seconds: int
+
+
+class ImageModelInternalConfig(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    provider: str
+    base_url: str
+    api_key: str
+    model: str
+    timeout_seconds: int
+
+
+class ZpaySecureConfigUpdateRequest(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool = False
+    gateway_url: str = Field(default="https://zpayz.cn", max_length=1024)
+    pid: str = Field(default="", max_length=128)
+    key: str | None = Field(default=None, max_length=2048)
+    sign_type: str = Field(default="MD5", max_length=16)
+    submit_path: str = Field(default="/submit.php", max_length=256)
+    mapi_path: str = Field(default="/mapi.php", max_length=256)
+    api_path: str = Field(default="/api.php", max_length=256)
+    supported_pay_types: list[str] = Field(default_factory=lambda: ["alipay", "wxpay"])
+    notify_url: str = Field(default="", max_length=1024)
+    return_url: str = Field(default="", max_length=1024)
+
+
+class ZpaySecureConfigResponse(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    gateway_url: str
+    pid: str
+    key_configured: bool
+    key_masked: str
+    sign_type: str
+    submit_path: str
+    mapi_path: str
+    api_path: str
+    supported_pay_types: list[str]
+    notify_url: str
+    return_url: str
+
+
+class ZpayInternalConfig(BaseModel):
+    model_config = _secure_config
+
+    enabled: bool
+    gateway_url: str
+    pid: str
+    key: str
+    sign_type: str
+    submit_path: str
+    mapi_path: str
+    api_path: str
+    supported_pay_types: list[str]
+    notify_url: str
+    return_url: str

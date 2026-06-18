@@ -1,0 +1,835 @@
+"""
+Celery tasks for AI image generation.
+
+Each task:
+  1. Loads its job from PostgreSQL (blocking sync session)
+  2. Validates input assets
+  3. Calls OpenAIImageClient
+  4. Uploads results to R2
+  5. Persists result assets
+  6. Marks job succeeded or failed+refunded
+
+Idempotency: before every step that could be retried, the task checks
+whether the job is already in a terminal state.  If it is, the step is
+skipped so retries cannot cause duplicate charges or duplicate DB entries.
+
+Logging: all worker logs include job_id for correlation.
+"""
+
+from __future__ import annotations
+
+import time
+import tempfile
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+from celery import Task
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.workers.celery_app import celery_app
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.logging import get_logger
+from app.modules.jobs.models import Job, JobAsset, JobEvent
+from app.modules.jobs.image_validation import validate_brush_mask_pair
+from app.modules.assets.models import Asset
+from app.modules.billing.models import CreditWallet, Subscription
+from app.modules.ai.openai_client import OpenAIImageClient, ImageResult
+from app.utils.r2_storage import r2_storage
+
+settings = get_settings()
+
+EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE = (
+    "Only edit the masked transparent area. Keep all unmasked areas unchanged, "
+    "including composition, lighting, background, colors, camera angle, people, objects, and details. "
+    "User instruction: {user_prompt}"
+)
+
+# ─── Per-task logger factory ─────────────────────────────────────────────────────
+#
+# We do NOT use logging.getLogger(__name__) here.  Instead each task function
+# creates a logger bound to its job_id so every log line is automatically
+# tagged for correlation in log aggregation systems (e.g. Datadog, ELK).
+#
+
+def _task_logger(job_id: str) -> Any:
+    return get_logger("worker", job_id=job_id)
+
+
+# ─── Helpers ───────────────────────────────────────────────────────────────────
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _get_sync_session() -> Session:
+    """Create a new blocking sync DB session for this task invocation."""
+    return SessionLocal()
+
+
+def _commit(session: Session, session_kw: str = "commit") -> None:
+    """Commit or rollback a session depending on context."""
+    try:
+        if session_kw == "commit":
+            session.commit()
+        else:
+            session.rollback()
+    except Exception:
+        session.rollback()
+        raise
+
+
+def _load_job(session: Session, job_id: str) -> Job | None:
+    stmt = select(Job).where(Job.id == job_id)
+    result = session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+def _load_job_assets(session: Session, job_id: str) -> list[JobAsset]:
+    stmt = (
+        select(JobAsset)
+        .where(JobAsset.job_id == job_id)
+        .order_by(JobAsset.sort_order)
+    )
+    result = session.execute(stmt)
+    return list(result.scalars().all())
+
+
+def _log_event(
+    session: Session,
+    job_id: str,
+    event_type: str,
+    message: str | None = None,
+    payload: dict | None = None,
+) -> JobEvent:
+    event = JobEvent(
+        job_id=job_id,
+        event_type=event_type,
+        message=message,
+        payload=payload,
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def _set_status(
+    session: Session,
+    job: Job,
+    status: str,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    openai_request_id: str | None = None,
+    openai_usage: dict | None = None,
+) -> Job:
+    job.status = status
+    now = _now()
+    if status == "queued":
+        job.queued_at = now
+    elif status == "processing":
+        job.started_at = now
+    elif status in ("succeeded", "failed", "canceled", "refunded"):
+        job.finished_at = now
+    if error_code is not None:
+        job.error_code = error_code
+    if error_message is not None:
+        job.error_message = error_message
+    if openai_request_id is not None:
+        job.openai_request_id = openai_request_id
+    if openai_usage is not None:
+        job.openai_usage = openai_usage
+    session.flush()
+    session.refresh(job)
+    return job
+
+
+def _is_terminal(job: Job | None) -> bool:
+    if job is None:
+        return True
+    return job.status in ("succeeded", "failed", "canceled", "refunded")
+
+
+def _refund_sync(
+    session: Session,
+    job: Job,
+    log: Any | None = None,
+) -> None:
+    """
+    Sync refund — restores subscription quota and credit balance.
+    Idempotent: only refunds amounts that were actually deducted (> 0).
+    """
+    total = job.subscription_quota_used + job.credits_used
+    if total == 0:
+        return
+
+    log = log or _task_logger(str(job.id))
+    log.info(
+        "job_refund_start",
+        credits=job.credits_used,
+        subscription_quota=job.subscription_quota_used,
+        total=total,
+    )
+
+    if job.subscription_quota_used > 0:
+        stmt = (
+            select(Subscription)
+            .where(
+                Subscription.user_id == job.user_id,
+                Subscription.status.in_(["active", "grace_period"]),
+            )
+            .order_by(Subscription.current_period_end.desc())
+            .limit(1)
+        )
+        result = session.execute(stmt)
+        sub = result.scalar_one_or_none()
+        if sub is not None:
+            sub.used_quota = max(0, sub.used_quota - job.subscription_quota_used)
+
+    if job.credits_used > 0:
+        stmt = select(CreditWallet).where(CreditWallet.user_id == job.user_id)
+        result = session.execute(stmt)
+        wallet = result.scalar_one_or_none()
+        if wallet is not None:
+            wallet.balance += job.credits_used
+            tx = _create_sync_transaction(
+                session,
+                user_id=job.user_id,
+                wallet_id=wallet.id,
+                tx_type="refund",
+                amount=job.credits_used,
+                balance_after=wallet.balance,
+                related_job_id=job.id,
+                description=f"Refund for failed job {job.id}",
+            )
+            session.add(tx)
+
+    session.flush()
+    log.info("job_refund_complete", total=total)
+
+
+def _create_sync_transaction(
+    session: Session,
+    user_id: Any,
+    wallet_id: Any,
+    tx_type: str,
+    amount: int,
+    balance_after: int,
+    related_job_id: Any = None,
+    related_payment_id: Any = None,
+    description: str | None = None,
+):
+    from app.modules.billing.models import CreditTransaction
+    return CreditTransaction(
+        user_id=user_id,
+        wallet_id=wallet_id,
+        type=tx_type,
+        amount=amount,
+        balance_after=balance_after,
+        related_job_id=related_job_id,
+        related_payment_id=related_payment_id,
+        description=description,
+    )
+
+
+def _download_asset_bytes(storage_key: str, log: Any) -> bytes:
+    """Download an asset's raw bytes from R2."""
+    start = time.perf_counter()
+    data = r2_storage.download_bytes(storage_key)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    log.info(
+        "r2_download",
+        operation="download_bytes",
+        storage_key=storage_key,
+        size_bytes=len(data),
+        elapsed_ms=round(elapsed_ms, 1),
+    )
+    return data
+
+
+def _get_image_dimensions(data: bytes) -> tuple[int, int]:
+    """Return (width, height) of an image given raw bytes."""
+    img = Image.open(BytesIO(data))
+    return img.size  # (width, height)
+
+
+# ─── Base task class ─────────────────────────────────────────────────────────────
+
+class ImageTask(Task):
+    """
+    Base Celery task class for image generation.
+
+    Provides:
+      - Automatic sync DB session per task
+      - Idempotent failure handling (never double-refund)
+      - Structured error logging with job events
+    """
+
+    autoretry_for = (Exception,)
+    retry_backoff = True
+    retry_backoff_max = 600
+    max_retries = 3
+    acks_late = True
+    reject_on_worker_lost = True
+
+    def on_failure(
+        self, exc: Exception, task_id: str, args: tuple, kwargs: dict, einfo: Any,
+    ) -> None:
+        job_id = kwargs.get("job_id") or (args[0] if args else None)
+        log = _task_logger(job_id or task_id)
+        log.error(
+            "task_failed",
+            task_id=task_id,
+            retries=self.request.retries,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        if job_id:
+            _mark_job_failed_sync(
+                job_id,
+                error_code="WORKER_TASK_FAILED",
+                error_message=str(exc),
+            )
+
+    def on_retry(
+        self, exc: Exception, task_id: str, args: tuple, kwargs: dict, einfo: Any,
+    ) -> None:
+        job_id = kwargs.get("job_id") or (args[0] if args else None)
+        log = _task_logger(job_id or task_id)
+        log.warning(
+            "task_retrying",
+            task_id=task_id,
+            retries=self.request.retries,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        if job_id:
+            _mark_job_failed_sync(
+                job_id,
+                error_code="WORKER_TASK_RETRYING",
+                error_message=str(exc),
+            )
+
+
+# ─── Internal helpers (called from tasks) ─────────────────────────────────────
+
+def _mark_job_failed_sync(job_id: str, error_code: str, error_message: str) -> None:
+    """Mark job failed and refund — called from on_failure / on_retry hooks."""
+    log = _task_logger(job_id)
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if _is_terminal(job):
+            log.debug(
+                "job_already_terminal",
+                status=job.status if job else None,
+            )
+            return
+        _log_event(session, job_id, "worker_failure", error_message, {"error_code": error_code})
+        _refund_sync(session, job, log)
+        _set_status(session, job, "failed", error_code=error_code, error_message=error_message)
+        _log_event(session, job_id, "worker_refunded", "Refund applied by worker failure hook")
+        _commit(session)
+    except Exception:
+        _commit(session, "rollback")
+        raise
+    finally:
+        session.close()
+
+
+def _upload_result_images(
+    session: Session,
+    job: Job,
+    result: ImageResult,
+    log: Any,
+    *,
+    role: str = "output",
+) -> list[Asset]:
+    """
+    Upload generated images to R2 and create Asset records.
+
+    Returns a list of created Asset objects (not flushed — caller flushes).
+    """
+    mime_from_format = {"png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "webp": "image/webp"}
+    created = []
+
+    for i, img_data in enumerate(result.images):
+        raw_bytes: bytes = img_data["bytes"]
+        mime_type: str = img_data.get("mime_type", "image/png")
+        fmt = next((f for f, m in mime_from_format.items() if m == mime_type), "png")
+
+        storage_key = r2_storage.generate_result_key(
+            str(job.user_id),
+            str(job.id),
+            i,
+            fmt=fmt,
+        )
+
+        try:
+            start = time.perf_counter()
+            public_url = r2_storage.upload_bytes(raw_bytes, storage_key, mime_type)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            log.info(
+                "r2_upload",
+                operation="upload_bytes",
+                image_index=i,
+                storage_key=storage_key,
+                size_bytes=len(raw_bytes),
+                elapsed_ms=round(elapsed_ms, 1),
+            )
+        except Exception as exc:
+            log.error(
+                "r2_upload_failed",
+                image_index=i,
+                storage_key=storage_key,
+                error_type=type(exc).__name__,
+            )
+            raise
+
+        asset = Asset(
+            user_id=job.user_id,
+            type="result",
+            storage_bucket=settings.r2_bucket,
+            storage_key=storage_key,
+            public_url=public_url,
+            mime_type=mime_type,
+            width=None,
+            height=None,
+            file_size=len(raw_bytes),
+            checksum=None,
+        )
+        session.add(asset)
+        session.flush()
+        session.refresh(asset)
+
+        job_asset = JobAsset(
+            job_id=job.id,
+            asset_id=asset.id,
+            role=role,
+            sort_order=i,
+        )
+        session.add(job_asset)
+        session.flush()
+        created.append(asset)
+
+    return created
+
+
+# ─── Celery task definitions ────────────────────────────────────────────────────
+
+@celery_app.task(
+    bind=True,
+    base=ImageTask,
+    name="app.workers.image_tasks.text_to_image_task",
+    queue="image_generation",
+)
+def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
+    """
+    Generate images from a text prompt.
+
+    Expected kwargs from the API layer:
+      prompt, negative_prompt, aspect_ratio, image_size, quality,
+      output_format, result_count, style_preset
+    """
+    log = _task_logger(job_id)
+    log.info("task_started", task_type="text_to_image", kwargs_keys=list(kwargs.keys()))
+
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if job is None:
+            log.error("job_not_found")
+            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+        if _is_terminal(job):
+            log.info("job_already_terminal", status=job.status)
+            return {"job_id": job_id, "status": job.status}
+
+        # 1. Transition to processing
+        _log_event(session, job_id, "worker_started", "text_to_image task started")
+        _set_status(session, job, "processing")
+        log.info("job_processing", user_id=str(job.user_id))
+
+        # 2. Call OpenAI
+        client = OpenAIImageClient()
+        result: ImageResult = client.generate_text_to_image(
+            prompt=kwargs.get("prompt", job.prompt),
+            negative_prompt=kwargs.get("negative_prompt", job.negative_prompt),
+            image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
+            quality=kwargs.get("quality", job.quality or "high"),
+            output_format=kwargs.get("output_format", job.output_format or "png"),
+            result_count=kwargs.get("result_count", job.result_count or 1),
+            style_preset=kwargs.get("style_preset"),
+        )
+        log.info(
+            "openai_completed",
+            images_count=len(result.images),
+            elapsed_ms=round(result.elapsed_ms, 1),
+            openai_request_id=result.request_id,
+        )
+        _log_event(session, job_id, "openai_called", f"Received {len(result.images)} images", {
+            "request_id": result.request_id,
+            "usage": result.usage,
+        })
+
+        # 3. Upload results
+        assets = _upload_result_images(session, job, result, log)
+        log.info("results_uploaded", asset_count=len(assets))
+        _log_event(session, job_id, "results_uploaded", f"{len(assets)} assets created")
+
+        # 4. Mark succeeded
+        _set_status(
+            session, job, "succeeded",
+            openai_request_id=result.request_id,
+            openai_usage=result.usage,
+        )
+        _log_event(session, job_id, "job_succeeded", f"Job completed with {len(assets)} images")
+        log.info("task_succeeded", asset_ids=[str(a.id) for a in assets])
+
+        _commit(session)
+        return {
+            "job_id": job_id,
+            "status": "succeeded",
+            "asset_ids": [str(a.id) for a in assets],
+        }
+
+    except Exception as exc:
+        _commit(session, "rollback")
+        log.error(
+            "task_exception",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    base=ImageTask,
+    name="app.workers.image_tasks.image_to_image_task",
+    queue="image_generation",
+)
+def image_to_image_task(self, job_id: str, reference_asset_id: str, **kwargs: Any) -> dict:
+    """
+    Transform a reference image guided by a prompt.
+
+    Expected kwargs: prompt, negative_prompt, aspect_ratio, image_size,
+                     quality, output_format, result_count, reference_strength
+    """
+    log = _task_logger(job_id)
+    log.info("task_started", task_type="image_to_image")
+
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if job is None:
+            log.error("job_not_found")
+            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+        if _is_terminal(job):
+            log.info("job_already_terminal", status=job.status)
+            return {"job_id": job_id, "status": job.status}
+
+        _log_event(session, job_id, "worker_started", "image_to_image task started")
+        _set_status(session, job, "processing")
+        log.info("job_processing", user_id=str(job.user_id))
+
+        # Download reference asset
+        stmt = select(Asset).where(Asset.id == reference_asset_id, Asset.user_id == job.user_id)
+        result = session.execute(stmt)
+        asset = result.scalar_one_or_none()
+        if asset is None or not asset.public_url:
+            raise ValueError(f"Reference asset {reference_asset_id} not found or not accessible")
+        log.info("asset_downloading", asset_id=reference_asset_id, storage_key=asset.storage_key)
+
+        ref_bytes = _download_asset_bytes(asset.storage_key, log)
+        log.info("asset_downloaded", asset_id=reference_asset_id, size_bytes=len(ref_bytes))
+
+        ref_path = Path(f"/tmp/ref_{job_id}.png")
+        ref_path.write_bytes(ref_bytes)
+
+        try:
+            client = OpenAIImageClient()
+            result_img: ImageResult = client.generate_image_to_image(
+                prompt=kwargs.get("prompt", job.prompt),
+                input_image_path=str(ref_path),
+                image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
+                quality=kwargs.get("quality", job.quality or "high"),
+                output_format=kwargs.get("output_format", job.output_format or "png"),
+                result_count=kwargs.get("result_count", job.result_count or 1),
+                reference_strength=kwargs.get("reference_strength", 0.75),
+            )
+        finally:
+            if ref_path.exists():
+                ref_path.unlink()
+
+        log.info(
+            "openai_completed",
+            images_count=len(result_img.images),
+            elapsed_ms=round(result_img.elapsed_ms, 1),
+            openai_request_id=result_img.request_id,
+        )
+        _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+
+        assets = _upload_result_images(session, job, result_img, log)
+        log.info("results_uploaded", asset_count=len(assets))
+        _log_event(session, job_id, "results_uploaded", f"{len(assets)} assets created")
+
+        _set_status(
+            session, job, "succeeded",
+            openai_request_id=result_img.request_id,
+            openai_usage=result_img.usage,
+        )
+        _log_event(session, job_id, "job_succeeded", f"Job completed with {len(assets)} images")
+        log.info("task_succeeded", asset_ids=[str(a.id) for a in assets])
+
+        _commit(session)
+        return {
+            "job_id": job_id,
+            "status": "succeeded",
+            "asset_ids": [str(a.id) for a in assets],
+        }
+
+    except Exception as exc:
+        _commit(session, "rollback")
+        log.error(
+            "task_exception",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    base=ImageTask,
+    name="app.workers.image_tasks.multi_image_fusion_task",
+    queue="image_generation",
+)
+def multi_image_fusion_task(self, job_id: str, reference_asset_ids: list[str], **kwargs: Any) -> dict:
+    """
+    Blend multiple reference images into new images guided by a prompt.
+
+    Expected kwargs: prompt, negative_prompt, aspect_ratio, image_size,
+                     quality, output_format, result_count
+    """
+    if not reference_asset_ids:
+        raise ValueError("multi_image_fusion requires at least 2 reference assets")
+
+    log = _task_logger(job_id)
+    log.info("task_started", task_type="multi_image_fusion", asset_count=len(reference_asset_ids))
+
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if job is None:
+            log.error("job_not_found")
+            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+        if _is_terminal(job):
+            log.info("job_already_terminal", status=job.status)
+            return {"job_id": job_id, "status": job.status}
+
+        _log_event(session, job_id, "worker_started", "multi_image_fusion task started")
+        _set_status(session, job, "processing")
+        log.info("job_processing", user_id=str(job.user_id))
+
+        # Download all reference assets
+        temp_paths: list[Path] = []
+        for i, asset_id in enumerate(reference_asset_ids):
+            stmt = select(Asset).where(Asset.id == asset_id, Asset.user_id == job.user_id)
+            result = session.execute(stmt)
+            asset = result.scalar_one_or_none()
+            if asset is None or not asset.public_url:
+                raise ValueError(f"Reference asset {asset_id} not found or not accessible")
+            ref_bytes = _download_asset_bytes(asset.storage_key, log)
+            temp_path = Path(f"/tmp/fusion_{job_id}_{i}.png")
+            temp_path.write_bytes(ref_bytes)
+            temp_paths.append(temp_path)
+            log.info(
+                "asset_downloaded",
+                index=i,
+                asset_id=asset_id,
+                size_bytes=len(ref_bytes),
+            )
+
+        try:
+            client = OpenAIImageClient()
+            result_img: ImageResult = client.generate_multi_image_fusion(
+                prompt=kwargs.get("prompt", job.prompt),
+                input_image_paths=[str(p) for p in temp_paths],
+                image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
+                quality=kwargs.get("quality", job.quality or "high"),
+                output_format=kwargs.get("output_format", job.output_format or "png"),
+                result_count=kwargs.get("result_count", job.result_count or 1),
+            )
+        finally:
+            for p in temp_paths:
+                if p.exists():
+                    p.unlink()
+
+        log.info(
+            "openai_completed",
+            images_count=len(result_img.images),
+            elapsed_ms=round(result_img.elapsed_ms, 1),
+            openai_request_id=result_img.request_id,
+        )
+        _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+
+        assets = _upload_result_images(session, job, result_img, log)
+        log.info("results_uploaded", asset_count=len(assets))
+        _log_event(session, job_id, "results_uploaded", f"{len(assets)} assets created")
+
+        _set_status(
+            session, job, "succeeded",
+            openai_request_id=result_img.request_id,
+            openai_usage=result_img.usage,
+        )
+        _log_event(session, job_id, "job_succeeded", f"Job completed with {len(assets)} images")
+        log.info("task_succeeded", asset_ids=[str(a.id) for a in assets])
+
+        _commit(session)
+        return {
+            "job_id": job_id,
+            "status": "succeeded",
+            "asset_ids": [str(a.id) for a in assets],
+        }
+
+    except Exception as exc:
+        _commit(session, "rollback")
+        log.error(
+            "task_exception",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise
+
+
+@celery_app.task(
+    bind=True,
+    base=ImageTask,
+    name="app.workers.image_tasks.edit_image_task",
+    queue="image_generation",
+)
+def edit_image_task(
+    self,
+    job_id: str,
+    original_asset_id: str,
+    mask_asset_id: str,
+    **kwargs: Any,
+) -> dict:
+    """
+    Inpaint / edit a region of an image defined by a mask.
+
+    Expected kwargs: prompt, negative_prompt, image_size, quality,
+                     output_format, result_count
+
+    Mask dimensions, PNG format, and alpha channel are re-validated here.
+    """
+    log = _task_logger(job_id)
+    log.info("task_started", task_type="edit_image")
+
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if job is None:
+            log.error("job_not_found")
+            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+        if _is_terminal(job):
+            log.info("job_already_terminal", status=job.status)
+            return {"job_id": job_id, "status": job.status}
+
+        _log_event(session, job_id, "worker_started", "edit_image task started")
+        _set_status(session, job, "processing")
+        log.info("job_processing", user_id=str(job.user_id))
+
+        # Download and validate original + mask
+        stmt_orig = select(Asset).where(Asset.id == original_asset_id, Asset.user_id == job.user_id)
+        result_orig = session.execute(stmt_orig)
+        orig_asset = result_orig.scalar_one_or_none()
+        if orig_asset is None or not orig_asset.public_url:
+            raise ValueError(f"Original asset {original_asset_id} not found or not accessible")
+
+        stmt_mask = select(Asset).where(Asset.id == mask_asset_id, Asset.user_id == job.user_id)
+        result_mask = session.execute(stmt_mask)
+        mask_asset = result_mask.scalar_one_or_none()
+        if mask_asset is None or not mask_asset.public_url:
+            raise ValueError(f"Mask asset {mask_asset_id} not found or not accessible")
+
+        log.info("assets_downloading")
+
+        orig_bytes = _download_asset_bytes(orig_asset.storage_key, log)
+        mask_bytes = _download_asset_bytes(mask_asset.storage_key, log)
+
+        validation = validate_brush_mask_pair(orig_bytes, mask_bytes)
+        log.info(
+            "assets_downloaded",
+            original_size=(validation.original_width, validation.original_height),
+            mask_size=(validation.mask_width, validation.mask_height),
+            mask_mode=validation.mask_mode,
+            mask_alpha_min=validation.mask_alpha_min,
+            mask_alpha_max=validation.mask_alpha_max,
+        )
+
+        # Save temp files
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as orig_tmp:
+            orig_tmp.write(orig_bytes)
+            orig_path = Path(orig_tmp.name)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as mask_tmp:
+            mask_tmp.write(mask_bytes)
+            mask_path = Path(mask_tmp.name)
+
+        user_prompt = kwargs.get("prompt", job.prompt)
+        enhanced_prompt = EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE.format(user_prompt=user_prompt)
+
+        try:
+            client = OpenAIImageClient()
+            result_img: ImageResult = client.edit_image_with_mask(
+                prompt=enhanced_prompt,
+                input_image_path=str(orig_path),
+                mask_image_path=str(mask_path),
+                image_size=kwargs.get("image_size", job.image_size or "auto"),
+                quality=kwargs.get("quality", job.quality or "high"),
+                output_format=kwargs.get("output_format", job.output_format or "png"),
+                result_count=kwargs.get("result_count", job.result_count or 1),
+            )
+        finally:
+            for p in (orig_path, mask_path):
+                if p.exists():
+                    p.unlink()
+
+        log.info(
+            "openai_completed",
+            images_count=len(result_img.images),
+            elapsed_ms=round(result_img.elapsed_ms, 1),
+            openai_request_id=result_img.request_id,
+        )
+        _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+
+        assets = _upload_result_images(session, job, result_img, log, role="output_image")
+        log.info("results_uploaded", asset_count=len(assets))
+        _log_event(session, job_id, "results_uploaded", f"{len(assets)} assets created")
+
+        _set_status(
+            session, job, "succeeded",
+            openai_request_id=result_img.request_id,
+            openai_usage=result_img.usage,
+        )
+        _log_event(session, job_id, "job_succeeded", f"Job completed with {len(assets)} images")
+        log.info("task_succeeded", asset_ids=[str(a.id) for a in assets])
+
+        _commit(session)
+        return {
+            "job_id": job_id,
+            "status": "succeeded",
+            "asset_ids": [str(a.id) for a in assets],
+        }
+
+    except Exception as exc:
+        _commit(session, "rollback")
+        log.error(
+            "task_exception",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise

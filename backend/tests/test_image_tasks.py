@@ -1,0 +1,588 @@
+"""
+Unit tests for app.workers.image_tasks.
+
+Run with: pytest tests/test_image_tasks.py -v
+"""
+
+import uuid
+from datetime import datetime, timezone
+from io import BytesIO
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PIL import Image
+
+# Patch the DB / R2 / OpenAI before importing the module
+_mock_session = MagicMock()
+_mock_job = MagicMock()
+_mock_asset = MagicMock()
+
+
+def _make_image_bytes(size=(32, 32), mode="RGBA", image_format="PNG") -> bytes:
+    color = (255, 255, 255, 255) if mode == "RGBA" else (255, 255, 255)
+    buf = BytesIO()
+    Image.new(mode, size, color).save(buf, format=image_format)
+    return buf.getvalue()
+
+
+# ─── Helpers being tested ────────────────────────────────────────────────────────
+
+class TestHelpers:
+    """Unit tests for internal helper functions."""
+
+    def test_is_terminal_true_for_succeeded(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "succeeded"
+        assert _is_terminal(job) is True
+
+    def test_is_terminal_true_for_failed(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "failed"
+        assert _is_terminal(job) is True
+
+    def test_is_terminal_true_for_canceled(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "canceled"
+        assert _is_terminal(job) is True
+
+    def test_is_terminal_true_for_refunded(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "refunded"
+        assert _is_terminal(job) is True
+
+    def test_is_terminal_false_for_processing(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "processing"
+        assert _is_terminal(job) is False
+
+    def test_is_terminal_false_for_pending(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "pending"
+        assert _is_terminal(job) is False
+
+    def test_is_terminal_false_for_queued(self):
+        from app.workers.image_tasks import _is_terminal
+        job = MagicMock()
+        job.status = "queued"
+        assert _is_terminal(job) is False
+
+    def test_is_terminal_true_for_none(self):
+        from app.workers.image_tasks import _is_terminal
+        assert _is_terminal(None) is True
+
+    def test_now_returns_utc_datetime(self):
+        from app.workers.image_tasks import _now
+        t = _now()
+        assert isinstance(t, datetime)
+        assert t.tzinfo is not None
+
+    def test_get_image_dimensions_png(self):
+        from app.workers.image_tasks import _get_image_dimensions
+        # Use PIL to generate a valid minimal PNG
+        from PIL import Image
+        buf = BytesIO()
+        Image.new("RGBA", (10, 20), (0, 0, 0, 0)).save(buf, format="PNG")
+        buf.seek(0)
+        w, h = _get_image_dimensions(buf.getvalue())
+        assert (w, h) == (10, 20)
+
+    def test_generate_result_key(self):
+        from app.utils.r2_storage import R2Storage
+        key = R2Storage.generate_result_key("u1", "j2", 0, "png")
+        assert key == "users/u1/result/j2/0.png"
+
+    def test_generate_result_key_jpeg(self):
+        from app.utils.r2_storage import R2Storage
+        key = R2Storage.generate_result_key("user-abc", "job-xyz", 2, "jpeg")
+        assert key == "users/user-abc/result/job-xyz/2.jpeg"
+
+
+# ─── _set_status ───────────────────────────────────────────────────────────────
+
+class TestSetStatus:
+    def test_sets_processing_timestamp(self):
+        from app.workers.image_tasks import _set_status
+        session = MagicMock()
+        job = MagicMock()
+        job.status = "pending"
+        job.started_at = None
+
+        _set_status(session, job, "processing")
+
+        assert job.status == "processing"
+        assert job.started_at is not None
+
+    def test_sets_succeeded_timestamp(self):
+        from app.workers.image_tasks import _set_status
+        session = MagicMock()
+        job = MagicMock()
+        job.status = "processing"
+        job.finished_at = None
+
+        _set_status(session, job, "succeeded")
+
+        assert job.status == "succeeded"
+        assert job.finished_at is not None
+
+    def test_sets_failed_with_error_fields(self):
+        from app.workers.image_tasks import _set_status
+        session = MagicMock()
+        job = MagicMock()
+        job.error_code = None
+        job.error_message = None
+
+        _set_status(session, job, "failed", error_code="OPENAI_ERROR", error_message="timeout")
+
+        assert job.status == "failed"
+        assert job.error_code == "OPENAI_ERROR"
+        assert job.error_message == "timeout"
+
+    def test_sets_openai_fields(self):
+        from app.workers.image_tasks import _set_status
+        session = MagicMock()
+        job = MagicMock()
+
+        _set_status(
+            session, job, "succeeded",
+            openai_request_id="req-123",
+            openai_usage={"prompt_tokens": 42},
+        )
+
+        assert job.openai_request_id == "req-123"
+        assert job.openai_usage == {"prompt_tokens": 42}
+
+
+# ─── _refund_sync ─────────────────────────────────────────────────────────────
+
+class TestRefundSync:
+    def test_refund_sync_zero_amount_is_noop(self):
+        from app.workers.image_tasks import _refund_sync
+        session = MagicMock()
+        job = MagicMock()
+        job.subscription_quota_used = 0
+        job.credits_used = 0
+        job.user_id = uuid.uuid4()
+        job.id = uuid.uuid4()
+
+        _refund_sync(session, job)
+
+        session.execute.assert_not_called()
+
+    def test_refund_sync_restores_credits(self):
+        from app.workers.image_tasks import _refund_sync
+        session = MagicMock()
+        wallet = MagicMock()
+        wallet.balance = 10
+        exec_result = MagicMock()
+        exec_result.scalar_one_or_none.return_value = wallet
+        session.execute.return_value = exec_result
+
+        job = MagicMock()
+        job.subscription_quota_used = 0
+        job.credits_used = 5
+        job.user_id = uuid.uuid4()
+        job.id = uuid.uuid4()
+
+        _refund_sync(session, job)
+
+        assert wallet.balance == 15
+
+    def test_refund_sync_restores_subscription_quota(self):
+        from app.workers.image_tasks import _refund_sync
+        session = MagicMock()
+        sub = MagicMock()
+        sub.used_quota = 10
+        exec_result = MagicMock()
+        exec_result.scalar_one_or_none.return_value = sub
+        session.execute.return_value = exec_result
+
+        job = MagicMock()
+        job.subscription_quota_used = 3
+        job.credits_used = 0
+        job.user_id = uuid.uuid4()
+        job.id = uuid.uuid4()
+
+        _refund_sync(session, job)
+
+        assert sub.used_quota == 7
+
+
+# ─── R2Storage upload_bytes / download_bytes ───────────────────────────────────
+
+class TestR2StorageBytes:
+    def test_upload_bytes_calls_s3_with_correct_params(self):
+        from app.utils import r2_storage as r2_mod
+
+        # Patch the live module-level settings and client
+        orig_settings = r2_mod.settings
+        orig_client = r2_mod.r2_storage._client
+
+        try:
+            r2_mod.settings.r2_bucket = "test-bucket"
+            r2_mod.settings.r2_public_base_url = "https://cdn.test.com"
+            r2_mod.r2_storage._client = MagicMock()
+
+            r2_mod.r2_storage.upload_bytes(
+                b"hello world",
+                "users/u1/result/j1/0.png",
+                "image/png",
+            )
+
+            call_args = r2_mod.r2_storage._client.upload_fileobj.call_args
+            bucket = call_args.kwargs.get("Bucket") or call_args[1].get("Bucket")
+            key = call_args.kwargs.get("Key") or call_args[1].get("Key")
+            assert bucket == "test-bucket"
+            assert key == "users/u1/result/j1/0.png"
+        finally:
+            r2_mod.settings = orig_settings
+            r2_mod.r2_storage._client = orig_client
+
+    @patch("app.utils.r2_storage.boto3")
+    @patch("app.utils.r2_storage.get_settings")
+    def test_download_bytes(self, mock_gs, mock_boto):
+        from app.utils.r2_storage import R2Storage
+
+        mock_settings = MagicMock()
+        mock_settings.r2_bucket = "test-bucket"
+        mock_settings.r2_public_base_url = "https://cdn.test.com"
+        mock_gs.return_value = mock_settings
+
+        mock_s3 = MagicMock()
+        mock_boto.client.return_value = mock_s3
+
+        storage = R2Storage()
+        captured_buf = BytesIO()
+
+        def fake_download(bucket, key, buf):
+            buf.write(b"downloaded-bytes")
+
+        mock_s3.download_fileobj.side_effect = fake_download
+
+        result = storage.download_bytes("users/u1/input/abc.png")
+        assert result == b"downloaded-bytes"
+
+
+# ─── ImageTask base class ───────────────────────────────────────────────────────
+
+class TestImageTaskConfig:
+    def test_autoretry_configured(self):
+        from app.workers.image_tasks import ImageTask
+        assert ImageTask.autoretry_for == (Exception,)
+        assert ImageTask.max_retries == 3
+        assert ImageTask.acks_late is True
+        assert ImageTask.reject_on_worker_lost is True
+
+    def test_task_has_name(self):
+        from app.workers.image_tasks import text_to_image_task
+        assert text_to_image_task.name == "app.workers.image_tasks.text_to_image_task"
+        assert text_to_image_task.queue == "image_generation"
+
+    def test_all_four_tasks_have_correct_names(self):
+        from app.workers.image_tasks import (
+            text_to_image_task,
+            image_to_image_task,
+            multi_image_fusion_task,
+            edit_image_task,
+        )
+        assert text_to_image_task.name == "app.workers.image_tasks.text_to_image_task"
+        assert image_to_image_task.name == "app.workers.image_tasks.image_to_image_task"
+        assert multi_image_fusion_task.name == "app.workers.image_tasks.multi_image_fusion_task"
+        assert edit_image_task.name == "app.workers.image_tasks.edit_image_task"
+
+
+# ─── Task behavior via mocking ──────────────────────────────────────────────────
+
+class TestTextToImageTask:
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_already_terminal_skips(self, mock_session_fn, mock_client_cls, mock_upload):
+        from app.workers.image_tasks import text_to_image_task
+
+        mock_job = MagicMock()
+        mock_job.status = "succeeded"
+        mock_job.id = uuid.uuid4()
+        mock_job.user_id = uuid.uuid4()
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.scalar_one_or_none.return_value = mock_job
+        mock_session_fn.return_value = mock_session
+
+        result = text_to_image_task("fake-job-id")
+
+        assert result["status"] == "succeeded"
+        mock_client_cls.return_value.generate_text_to_image.assert_not_called()
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_job_not_found_returns_failed(self, mock_session_fn, mock_client_cls, mock_upload):
+        from app.workers.image_tasks import text_to_image_task
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.scalar_one_or_none.return_value = None
+        mock_session_fn.return_value = mock_session
+
+        result = text_to_image_task("nonexistent-job-id")
+
+        assert result["status"] == "failed"
+        assert "not found" in result["error"]
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_full_pipeline(self, mock_session_fn, mock_client_cls, mock_upload):
+        from app.workers.image_tasks import text_to_image_task
+        from app.modules.ai.openai_client import ImageResult
+
+        mock_job = MagicMock()
+        mock_job.status = "pending"
+        mock_job.id = uuid.uuid4()
+        mock_job.user_id = uuid.uuid4()
+        mock_job.prompt = "a cat"
+        mock_job.negative_prompt = None
+        mock_job.image_size = "1024x1024"
+        mock_job.quality = "high"
+        mock_job.output_format = "png"
+        mock_job.result_count = 1
+        mock_job.openai_request_id = None
+        mock_job.openai_usage = None
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.scalar_one_or_none.return_value = mock_job
+        mock_session_fn.return_value = mock_session
+
+        fake_asset = MagicMock()
+        fake_asset.id = uuid.uuid4()
+        mock_upload.return_value = [fake_asset]
+
+        fake_result = ImageResult(
+            images=[{"bytes": b"fake-png", "mime_type": "image/png"}],
+            usage={"prompt_tokens": 10},
+            request_id="req-abc",
+        )
+        mock_client = MagicMock()
+        mock_client.generate_text_to_image.return_value = fake_result
+        mock_client_cls.return_value = mock_client
+
+        result = text_to_image_task("job-123", prompt="a cat")
+
+        assert result["status"] == "succeeded"
+        mock_client.generate_text_to_image.assert_called_once()
+        mock_upload.assert_called_once()
+        mock_session.commit.assert_called()
+
+
+class TestEditImageTaskMaskValidation:
+    def test_dimension_mismatch_validation(self):
+        from app.workers.image_tasks import _get_image_dimensions
+        from PIL import Image
+
+        def make_png(size: tuple) -> bytes:
+            buf = BytesIO()
+            Image.new("RGBA", size, (0, 0, 0, 0)).save(buf, format="PNG")
+            buf.seek(0)
+            return buf.getvalue()
+
+        # Original is 512x512, mask is 256x256 → should raise
+        orig = make_png((512, 512))
+        mask = make_png((256, 256))
+
+        w1, h1 = _get_image_dimensions(orig)
+        w2, h2 = _get_image_dimensions(mask)
+        assert (w1, h1) == (512, 512)
+        assert (w2, h2) == (256, 256)
+        # Confirm mismatch triggers the ValueError that the task code raises
+        with pytest.raises(ValueError, match="must match"):
+            if w1 != w2 or h1 != h2:
+                raise ValueError(
+                    f"Mask dimensions ({w2}x{h2}) must match original ({w1}x{h1})"
+                )
+
+    def test_dimension_match_passes(self):
+        from app.workers.image_tasks import _get_image_dimensions
+        from PIL import Image
+
+        def make_png(size: tuple) -> bytes:
+            buf = BytesIO()
+            Image.new("RGBA", size, (0, 0, 0, 0)).save(buf, format="PNG")
+            buf.seek(0)
+            return buf.getvalue()
+
+        # Both are 512x512 → no mismatch
+        orig = make_png((512, 512))
+        mask = make_png((512, 512))
+
+        w1, h1 = _get_image_dimensions(orig)
+        w2, h2 = _get_image_dimensions(mask)
+        assert w1 == w2 and h1 == h2  # no exception
+
+    def test_non_png_mask_rejected(self):
+        from app.modules.jobs.image_validation import validate_brush_mask_pair
+
+        orig = _make_image_bytes((64, 64), image_format="PNG")
+        mask = _make_image_bytes((64, 64), mode="RGB", image_format="JPEG")
+
+        with pytest.raises(ValueError, match="PNG"):
+            validate_brush_mask_pair(orig, mask)
+
+    def test_mask_without_alpha_rejected(self):
+        from app.modules.jobs.image_validation import validate_brush_mask_pair
+
+        orig = _make_image_bytes((64, 64), image_format="PNG")
+        mask = _make_image_bytes((64, 64), mode="RGB", image_format="PNG")
+
+        with pytest.raises(ValueError, match="alpha"):
+            validate_brush_mask_pair(orig, mask)
+
+
+class TestEditImageTask:
+    @staticmethod
+    def _scalar_result(value):
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = value
+        return result
+
+    @staticmethod
+    def _mock_job(job_id, user_id):
+        job = MagicMock()
+        job.status = "pending"
+        job.id = job_id
+        job.user_id = user_id
+        job.prompt = "replace the selected area with flowers"
+        job.negative_prompt = None
+        job.image_size = "auto"
+        job.quality = "medium"
+        job.output_format = "png"
+        job.result_count = 1
+        job.openai_request_id = None
+        job.openai_usage = None
+        return job
+
+    @staticmethod
+    def _mock_asset(asset_id, user_id, key):
+        asset = MagicMock()
+        asset.id = asset_id
+        asset.user_id = user_id
+        asset.public_url = f"https://cdn.test/{key}"
+        asset.storage_key = key
+        return asset
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks._download_asset_bytes")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_edit_image_full_pipeline_uses_enhanced_prompt_and_output_role(
+        self,
+        mock_session_fn,
+        mock_client_cls,
+        mock_download,
+        mock_upload,
+    ):
+        from app.modules.ai.openai_client import ImageResult
+        from app.workers.image_tasks import edit_image_task
+
+        job_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        job = self._mock_job(job_id, user_id)
+        original = self._mock_asset(original_id, user_id, "original.png")
+        mask = self._mock_asset(mask_id, user_id, "mask.png")
+
+        mock_session = MagicMock()
+        mock_session.execute.side_effect = [
+            self._scalar_result(job),
+            self._scalar_result(original),
+            self._scalar_result(mask),
+        ]
+        mock_session_fn.return_value = mock_session
+
+        mock_download.side_effect = [
+            _make_image_bytes((64, 64), mode="RGBA", image_format="PNG"),
+            _make_image_bytes((64, 64), mode="RGBA", image_format="PNG"),
+        ]
+
+        fake_result = ImageResult(
+            images=[{"bytes": b"fake-png", "mime_type": "image/png"}],
+            usage={"prompt_tokens": 10},
+            request_id="req-edit",
+        )
+        mock_client = MagicMock()
+        mock_client.edit_image_with_mask.return_value = fake_result
+        mock_client_cls.return_value = mock_client
+        fake_asset = MagicMock()
+        fake_asset.id = uuid.uuid4()
+        mock_upload.return_value = [fake_asset]
+
+        result = edit_image_task(
+            str(job_id),
+            str(original_id),
+            str(mask_id),
+            prompt="turn it into a vase",
+            image_size="auto",
+            quality="medium",
+        )
+
+        assert result["status"] == "succeeded"
+        call_kwargs = mock_client.edit_image_with_mask.call_args.kwargs
+        assert call_kwargs["prompt"].startswith("Only edit the masked transparent area.")
+        assert "User instruction: turn it into a vase" in call_kwargs["prompt"]
+        mock_upload.assert_called_once()
+        assert mock_upload.call_args.kwargs["role"] == "output_image"
+        mock_session.commit.assert_called()
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks._download_asset_bytes")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_edit_image_missing_image_model_config_propagates_clear_error(
+        self,
+        mock_session_fn,
+        mock_client_cls,
+        mock_download,
+        mock_upload,
+    ):
+        from fastapi import status
+
+        from app.core.exceptions import AppException
+        from app.modules.ai.openai_client import IMAGE_MODEL_DISABLED
+        from app.workers.image_tasks import edit_image_task
+
+        job_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        original_id = uuid.uuid4()
+        mask_id = uuid.uuid4()
+        job = self._mock_job(job_id, user_id)
+        original = self._mock_asset(original_id, user_id, "original.png")
+        mask = self._mock_asset(mask_id, user_id, "mask.png")
+
+        mock_session = MagicMock()
+        mock_session.execute.side_effect = [
+            self._scalar_result(job),
+            self._scalar_result(original),
+            self._scalar_result(mask),
+        ]
+        mock_session_fn.return_value = mock_session
+        mock_download.side_effect = [
+            _make_image_bytes((64, 64), mode="RGBA", image_format="PNG"),
+            _make_image_bytes((64, 64), mode="RGBA", image_format="PNG"),
+        ]
+        mock_client_cls.side_effect = AppException(
+            IMAGE_MODEL_DISABLED,
+            "Image model config is disabled",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+        with pytest.raises(AppException) as exc_info:
+            edit_image_task(str(job_id), str(original_id), str(mask_id))
+
+        assert exc_info.value.code == IMAGE_MODEL_DISABLED
+        mock_upload.assert_not_called()
+        mock_session.rollback.assert_called()

@@ -1,0 +1,53 @@
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+_admin_config_config = ConfigDict(extra="forbid")
+
+
+class AdminConfigListFilter(BaseModel):
+    model_config = _admin_config_config
+
+    keyword: str | None = None
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=50, ge=1, le=100)
+
+
+class AdminConfigUpdateRequest(BaseModel):
+    model_config = _admin_config_config
+
+    value: Any
+    description: str | None = None
+
+
+class Pagination(BaseModel):
+    model_config = _admin_config_config
+
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+class AdminConfigPayload(BaseModel):
+    model_config = _admin_config_config
+
+    key: str
+    value: Any
+    description: str | None = None
+    updated_by: str | None = None
+    created_at: str
+    updated_at: str | None = None
+
+
+class AdminConfigListResponse(BaseModel):
+    model_config = _admin_config_config
+
+    items: list[AdminConfigPayload]
+    pagination: Pagination
+
+
+class AdminConfigResponse(BaseModel):
+    model_config = _admin_config_config
+
+    config: AdminConfigPayload
