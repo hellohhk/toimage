@@ -489,6 +489,45 @@ class TestAdminSecureConfigService:
 
         assert config.config_value["api_key_ciphertext"] == existing_ciphertext
 
+    async def test_image_model_root_base_url_is_normalized_on_save(self, monkeypatch):
+        monkeypatch.setenv("CONFIG_ENCRYPTION_KEY", "test-encryption-key")
+        from app.core.config import get_settings
+        get_settings.cache_clear()
+
+        existing_ciphertext = encrypt_config_value("sk-old-secret")
+        config = mock_config(
+            config_key="image_model",
+            config_value={
+                "enabled": True,
+                "provider": "openai_compatible",
+                "base_url": "https://api.openai.com/v1",
+                "api_key_ciphertext": existing_ciphertext,
+                "model": "gpt-image-2",
+                "timeout_seconds": 120,
+            },
+        )
+        session = MagicMock()
+        session.flush = AsyncMock()
+        session.refresh = AsyncMock()
+        service = AdminSecureConfigService(session)
+        service._get_config = AsyncMock(return_value=config)
+
+        with patch("app.modules.admin.configs.secure_service.AdminAuditService.log_action", new_callable=AsyncMock):
+            response = await service.update_image_model(
+                data=ImageModelSecureConfigUpdateRequest(
+                    enabled=True,
+                    provider="openai_compatible",
+                    base_url="https://www.codex2api.com/",
+                    api_key="",
+                    model="gpt-image-2",
+                    timeout_seconds=120,
+                ),
+                admin=mock_admin(),
+            )
+
+        assert config.config_value["base_url"] == "https://www.codex2api.com/v1"
+        assert response.base_url == "https://www.codex2api.com/v1"
+
 
 class TestAdminAnnouncementService:
     async def test_delete_announcement_disables_and_writes_audit(self):

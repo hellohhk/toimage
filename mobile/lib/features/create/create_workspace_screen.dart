@@ -6,6 +6,7 @@ import '../../core/models/asset_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
+import '../../core/repositories/summary_repository.dart';
 import '../../core/theme/app_theme.dart';
 import '../../shared/widgets/image_picker_widget.dart';
 import '../job/job_result_screen.dart';
@@ -237,55 +238,55 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             entry.state == _UploadState.success && entry.result != null)
         .toList();
 
-    late Future<ApiResult<JobModel>> jobFuture;
-    switch (_mode) {
-      case CreateMode.textToImage:
-        jobFuture = JobRepository.instance.createTextToImageJob(
-          prompt: prompt,
-          negativePrompt: negative,
-          aspectRatio: _aspectRatio,
-          imageSize: _imageSize,
-          quality: _quality,
-          resultCount: _resultCount,
-        );
-      case CreateMode.imageToImage:
-        jobFuture = JobRepository.instance.createImageToImageJob(
-          inputAssetId: uploaded.first.result!.assetId,
-          prompt: prompt,
-          negativePrompt: negative,
-          aspectRatio: _aspectRatio,
-          imageSize: _imageSize,
-          quality: _quality,
-          resultCount: _resultCount,
-        );
-      case CreateMode.multiImageFusion:
-        jobFuture = JobRepository.instance.createMultiImageFusionJob(
-          inputAssetIds:
-              uploaded.map((entry) => entry.result!.assetId).toList(),
-          prompt: prompt,
-          negativePrompt: negative,
-          aspectRatio: _aspectRatio,
-          imageSize: _imageSize,
-          quality: _quality,
-          resultCount: _resultCount,
-        );
-      case CreateMode.editImage:
-        jobFuture = JobRepository.instance.createEditImageJob(
-          inputAssetId: uploaded[0].result!.assetId,
-          maskAssetId: uploaded[1].result!.assetId,
-          prompt: prompt,
-          negativePrompt: negative,
-          imageSize: _imageSize,
-          quality: _quality,
-          resultCount: _resultCount,
-        );
+    Future<ApiResult<JobModel>> createJob() {
+      return switch (_mode) {
+        CreateMode.textToImage => JobRepository.instance.createTextToImageJob(
+            prompt: prompt,
+            negativePrompt: negative,
+            aspectRatio: _aspectRatio,
+            imageSize: _imageSize,
+            quality: _quality,
+            resultCount: _resultCount,
+          ),
+        CreateMode.imageToImage => JobRepository.instance.createImageToImageJob(
+            inputAssetId: uploaded.first.result!.assetId,
+            prompt: prompt,
+            negativePrompt: negative,
+            aspectRatio: _aspectRatio,
+            imageSize: _imageSize,
+            quality: _quality,
+            resultCount: _resultCount,
+          ),
+        CreateMode.multiImageFusion =>
+          JobRepository.instance.createMultiImageFusionJob(
+            inputAssetIds:
+                uploaded.map((entry) => entry.result!.assetId).toList(),
+            prompt: prompt,
+            negativePrompt: negative,
+            aspectRatio: _aspectRatio,
+            imageSize: _imageSize,
+            quality: _quality,
+            resultCount: _resultCount,
+          ),
+        CreateMode.editImage => JobRepository.instance.createEditImageJob(
+            inputAssetId: uploaded[0].result!.assetId,
+            maskAssetId: uploaded[1].result!.assetId,
+            prompt: prompt,
+            negativePrompt: negative,
+            imageSize: _imageSize,
+            quality: _quality,
+            resultCount: _resultCount,
+          ),
+      };
     }
 
     if (!mounted) return;
-    await Navigator.of(context).push<JobModel>(
-      MaterialPageRoute(
-          builder: (_) => JobResultScreen(createJob: () => jobFuture)),
+    final result = await Navigator.of(context).push<JobModel>(
+      MaterialPageRoute(builder: (_) => JobResultScreen(createJob: createJob)),
     );
+    if (result?.status == JobStatus.succeeded) {
+      ref.invalidate(dashboardSummaryProvider);
+    }
   }
 
   String? _validate() {

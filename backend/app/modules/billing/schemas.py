@@ -40,6 +40,22 @@ class ProductsResponse(BaseModel):
     subscription_products: list[SubscriptionProductResponse]
 
 
+class CreditTransactionResponse(BaseModel):
+    """Credit ledger item in GET /v1/billing/credit-transactions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    type: str
+    amount: int
+    delta: int
+    balance_after: int
+    description: str | None
+    related_job_id: str | None
+    related_payment_id: str | None
+    created_at: datetime
+
+
 # ─── IAP Verify request schemas ─────────────────────────────────────────────
 
 class IapVerifyRequest(BaseModel):

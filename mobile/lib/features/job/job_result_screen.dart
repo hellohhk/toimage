@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api/api_result.dart';
 import '../../core/models/job_model.dart';
+import '../../core/services/image_save/image_save_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../shared/widgets/common_widgets.dart';
 import 'job_polling_controller.dart';
@@ -26,13 +27,15 @@ class JobResultScreen extends ConsumerStatefulWidget {
 }
 
 class _JobResultScreenState extends ConsumerState<JobResultScreen> {
+  String? _lastPrecachedJobId;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(jobPollingProvider.notifier).createAndPoll(
-        createJob: widget.createJob,
-      );
+            createJob: widget.createJob,
+          );
     });
   }
 
@@ -40,6 +43,7 @@ class _JobResultScreenState extends ConsumerState<JobResultScreen> {
   Widget build(BuildContext context) {
     final pollingState = ref.watch(jobPollingProvider);
     final job = pollingState.job;
+    _precacheOutputsWhenReady(pollingState);
 
     return Scaffold(
       appBar: AppBar(
@@ -67,18 +71,19 @@ class _JobResultScreenState extends ConsumerState<JobResultScreen> {
     return switch (pollingState.phase) {
       JobPollingPhase.idle ||
       JobPollingPhase.creating ||
-      JobPollingPhase.polling => _LoadingBody(
+      JobPollingPhase.polling =>
+        _LoadingBody(
           phase: pollingState.phase,
           elapsed: pollingState.elapsed,
           pollCount: pollingState.pollCount,
           job: pollingState.job,
         ),
       JobPollingPhase.succeeded => _SuccessBody(job: pollingState.job!),
-      JobPollingPhase.failed    => _ErrorBody(
+      JobPollingPhase.failed => _ErrorBody(
           message: pollingState.errorMessage ?? pollingState.job?.errorMessage,
           onRetry: () => _retry(),
         ),
-      JobPollingPhase.canceled => _ErrorBody(
+      JobPollingPhase.canceled => const _ErrorBody(
           message: 'Task was canceled.',
           onRetry: null,
         ),
@@ -86,29 +91,51 @@ class _JobResultScreenState extends ConsumerState<JobResultScreen> {
   }
 
   void _retry() {
-    ref.read(jobPollingProvider.notifier).createAndPoll(
-      createJob: widget.createJob,
-    );
+    final job = ref.read(jobPollingProvider).job;
+    final controller = ref.read(jobPollingProvider.notifier);
+    if (job != null) {
+      controller.pollJob(job.id);
+    } else {
+      controller.createAndPoll(createJob: widget.createJob);
+    }
+  }
+
+  void _precacheOutputsWhenReady(JobPollingState pollingState) {
+    final job = pollingState.job;
+    if (pollingState.phase != JobPollingPhase.succeeded || job == null) return;
+    if (_lastPrecachedJobId == job.id) return;
+    _lastPrecachedJobId = job.id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      for (final asset in job.outputAssets) {
+        final url = asset.publicUrl;
+        if (url != null && url.trim().isNotEmpty) {
+          precacheImage(NetworkImage(url), context);
+        }
+      }
+    });
   }
 
   void _shareResult(JobModel? job) {
     if (job == null) return;
-    final url = job.outputAssets.isNotEmpty ? job.outputAssets.first.publicUrl : null;
+    final url =
+        job.outputAssets.isNotEmpty ? job.outputAssets.first.publicUrl : null;
     if (url != null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Share: $url'), behavior: SnackBarBehavior.floating),
+        SnackBar(
+            content: Text('Share: $url'), behavior: SnackBarBehavior.floating),
       );
     }
   }
 
   static String _titleForPhase(JobPollingPhase phase) {
     return switch (phase) {
-      JobPollingPhase.idle       => 'Image Generation',
-      JobPollingPhase.creating   => 'Starting...',
-      JobPollingPhase.polling    => 'Generating',
-      JobPollingPhase.succeeded  => 'Result',
-      JobPollingPhase.failed     => 'Generation Failed',
-      JobPollingPhase.canceled   => 'Canceled',
+      JobPollingPhase.idle => 'Image Generation',
+      JobPollingPhase.creating => 'Starting...',
+      JobPollingPhase.polling => 'Generating',
+      JobPollingPhase.succeeded => 'Result',
+      JobPollingPhase.failed => 'Generation Failed',
+      JobPollingPhase.canceled => 'Canceled',
     };
   }
 }
@@ -165,18 +192,18 @@ class _LoadingBody extends StatelessWidget {
 
   String get _statusLabel {
     return switch (phase) {
-      JobPollingPhase.idle      => 'Preparing...',
-      JobPollingPhase.creating  => 'Creating task...',
-      JobPollingPhase.polling   => 'AI is generating',
+      JobPollingPhase.idle => 'Preparing...',
+      JobPollingPhase.creating => 'Creating task...',
+      JobPollingPhase.polling => 'AI is generating',
       _ => '',
     };
   }
 
   String get _statusSubtitle {
     return switch (phase) {
-      JobPollingPhase.idle      => 'Please wait',
-      JobPollingPhase.creating  => 'Submitting to server',
-      JobPollingPhase.polling   => job?.status.label ?? 'Creating your image',
+      JobPollingPhase.idle => 'Please wait',
+      JobPollingPhase.creating => 'Submitting to server',
+      JobPollingPhase.polling => job?.status.label ?? 'Creating your image',
       _ => '',
     };
   }
@@ -200,8 +227,9 @@ class _AnimatedBrainIconState extends State<_AnimatedBrainIcon>
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(duration: const Duration(seconds: 2), vsync: this)
-      ..repeat();
+    _ctrl =
+        AnimationController(duration: const Duration(seconds: 2), vsync: this)
+          ..repeat();
     _scale = Tween<double>(begin: 0.9, end: 1.1).animate(
       CurvedAnimation(parent: _ctrl, curve: Curves.easeInOut),
     );
@@ -229,7 +257,7 @@ class _AnimatedBrainIconState extends State<_AnimatedBrainIcon>
               width: 100,
               height: 100,
               decoration: BoxDecoration(
-                gradient: LinearGradient(
+                gradient: const LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
                   colors: [
@@ -275,7 +303,8 @@ class _ProcessingDotsState extends State<_ProcessingDots>
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(duration: const Duration(milliseconds: 1400), vsync: this)
+    _ctrl = AnimationController(
+        duration: const Duration(milliseconds: 1400), vsync: this)
       ..repeat();
   }
 
@@ -340,7 +369,8 @@ class _ProgressStats extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.timer_outlined, size: 14, color: theme.colorScheme.onSurfaceVariant),
+        Icon(Icons.timer_outlined,
+            size: 14, color: theme.colorScheme.onSurfaceVariant),
         const SizedBox(width: 4),
         Text(
           '$mins:${remainSecs.toString().padLeft(2, '0')}',
@@ -349,7 +379,8 @@ class _ProgressStats extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 16),
-        Icon(Icons.refresh, size: 14, color: theme.colorScheme.onSurfaceVariant),
+        Icon(Icons.refresh,
+            size: 14, color: theme.colorScheme.onSurfaceVariant),
         const SizedBox(width: 4),
         Text(
           '$pollCount polls',
@@ -375,7 +406,7 @@ class _SuccessBody extends StatelessWidget {
     final outputs = job.outputAssets;
 
     if (outputs.isEmpty) {
-      return AppErrorView(
+      return const AppErrorView(
         message: 'No output images returned.',
         onRetry: null,
       );
@@ -392,7 +423,8 @@ class _SuccessBody extends StatelessWidget {
                 Row(
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
                         color: AppTheme.success.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(20),
@@ -400,7 +432,8 @@ class _SuccessBody extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(Icons.check_circle, size: 14, color: AppTheme.success),
+                          const Icon(Icons.check_circle,
+                              size: 14, color: AppTheme.success),
                           const SizedBox(width: 4),
                           Text(
                             'Completed',
@@ -437,7 +470,8 @@ class _SuccessBody extends StatelessWidget {
               childAspectRatio: outputs.length == 1 ? 1 : 0.85,
             ),
             delegate: SliverChildBuilderDelegate(
-              (context, index) => _OutputImageCard(asset: outputs[index], index: index),
+              (context, index) =>
+                  _OutputImageCard(asset: outputs[index], index: index),
               childCount: outputs.length,
             ),
           ),
@@ -472,7 +506,8 @@ class _OutputImageCard extends StatelessWidget {
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(16),
           color: theme.colorScheme.surfaceContainerHighest,
-          border: Border.all(color: theme.colorScheme.outline.withValues(alpha: 0.1)),
+          border: Border.all(
+              color: theme.colorScheme.outline.withValues(alpha: 0.1)),
         ),
         clipBehavior: Clip.antiAlias,
         child: Stack(
@@ -482,12 +517,23 @@ class _OutputImageCard extends StatelessWidget {
               Image.network(
                 url,
                 fit: BoxFit.cover,
+                gaplessPlayback: true,
+                frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                  if (wasSynchronouslyLoaded || frame != null) return child;
+                  return Center(
+                    child: Icon(
+                      Icons.image_outlined,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  );
+                },
                 loadingBuilder: (_, child, progress) {
                   if (progress == null) return child;
                   return Center(
                     child: CircularProgressIndicator(
                       value: progress.expectedTotalBytes != null
-                          ? progress.cumulativeBytesLoaded / progress.expectedTotalBytes!
+                          ? progress.cumulativeBytesLoaded /
+                              progress.expectedTotalBytes!
                           : null,
                       strokeWidth: 2,
                     ),
@@ -497,7 +543,8 @@ class _OutputImageCard extends StatelessWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.broken_image_outlined, color: theme.colorScheme.error),
+                      Icon(Icons.broken_image_outlined,
+                          color: theme.colorScheme.error),
                       const SizedBox(height: 4),
                       Text('Failed to load', style: theme.textTheme.bodySmall),
                     ],
@@ -506,7 +553,8 @@ class _OutputImageCard extends StatelessWidget {
               )
             else
               Center(
-                child: Icon(Icons.image_not_supported_outlined, size: 40, color: theme.colorScheme.onSurfaceVariant),
+                child: Icon(Icons.image_not_supported_outlined,
+                    size: 40, color: theme.colorScheme.onSurfaceVariant),
               ),
             Positioned(
               right: 8,
@@ -547,7 +595,11 @@ class _OutputImageCard extends StatelessWidget {
           children: [
             Center(
               child: InteractiveViewer(
-                child: Image.network(url, fit: BoxFit.contain),
+                child: Image.network(
+                  url,
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                ),
               ),
             ),
             Positioned(
@@ -565,10 +617,17 @@ class _OutputImageCard extends StatelessWidget {
   }
 }
 
-class _ActionButtons extends StatelessWidget {
+class _ActionButtons extends StatefulWidget {
   final List<JobAsset> outputs;
 
   const _ActionButtons({required this.outputs});
+
+  @override
+  State<_ActionButtons> createState() => _ActionButtonsState();
+}
+
+class _ActionButtonsState extends State<_ActionButtons> {
+  bool _saving = false;
 
   @override
   Widget build(BuildContext context) {
@@ -577,9 +636,19 @@ class _ActionButtons extends StatelessWidget {
         SizedBox(
           width: double.infinity,
           child: ElevatedButton.icon(
-            onPressed: () => _saveImage(context),
-            icon: const Icon(Icons.download),
-            label: const Text('Save to Gallery'),
+            onPressed: _saving ? null : () => _saveImages(context),
+            icon: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.download),
+            label: Text(
+              _saving
+                  ? ImageSaveService.savingLabel
+                  : ImageSaveService.actionLabel,
+            ),
           ),
         ),
         const SizedBox(height: 12),
@@ -595,14 +664,57 @@ class _ActionButtons extends StatelessWidget {
     );
   }
 
-  void _saveImage(BuildContext context) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Save feature coming soon'), behavior: SnackBarBehavior.floating),
+  Future<void> _saveImages(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final downloadable = widget.outputs
+        .where((asset) => asset.publicUrl?.trim().isNotEmpty == true)
+        .toList();
+
+    if (downloadable.isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('No image URL is available.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    var savedCount = 0;
+    String? failureMessage;
+
+    for (var i = 0; i < downloadable.length; i++) {
+      final asset = downloadable[i];
+      final result = await ImageSaveService.saveImageFromUrl(
+        url: asset.publicUrl!,
+        assetId: asset.assetId,
+        index: i,
+      );
+      if (result.success) {
+        savedCount += 1;
+      } else {
+        failureMessage = result.message;
+        break;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() => _saving = false);
+
+    final message =
+        failureMessage ?? ImageSaveService.successMessage(savedCount);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+      ),
     );
   }
 
   void _shareImage(BuildContext context) {
-    final url = outputs.isNotEmpty ? outputs.first.publicUrl : null;
+    final url =
+        widget.outputs.isNotEmpty ? widget.outputs.first.publicUrl : null;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(url != null ? 'Share: $url' : 'No image to share'),
@@ -637,7 +749,8 @@ class _ErrorBody extends StatelessWidget {
                 color: AppTheme.error.withValues(alpha: 0.1),
                 shape: BoxShape.circle,
               ),
-              child: const Icon(Icons.error_outline, size: 40, color: AppTheme.error),
+              child: const Icon(Icons.error_outline,
+                  size: 40, color: AppTheme.error),
             ),
             const SizedBox(height: 24),
             Text(

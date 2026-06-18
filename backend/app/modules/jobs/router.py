@@ -47,9 +47,12 @@ def _job_asset_to_response(job_asset) -> JobAssetResponse | None:
 
 
 def _job_to_response(job) -> JobResponse:
+    job_assets = []
+    if "job_assets" in getattr(job, "__dict__", {}):
+        job_assets = getattr(job, "job_assets", []) or []
     attached_assets = [
         item
-        for job_asset in sorted(getattr(job, "job_assets", []), key=lambda ja: ja.sort_order)
+        for job_asset in sorted(job_assets, key=lambda ja: ja.sort_order)
         if (item := _job_asset_to_response(job_asset)) is not None
     ]
     input_assets = [item for item in attached_assets if item.role not in OUTPUT_ASSET_ROLES]

@@ -2,6 +2,8 @@
 
 import uuid
 
+from fastapi.concurrency import run_in_threadpool
+
 from app.core.config import get_settings
 from app.modules.assets.models import Asset
 from app.modules.assets.schemas import (
@@ -42,7 +44,8 @@ class AssetService:
             file_size=data.file_size,
         )
 
-        upload_url = r2_storage.generate_upload_url(
+        upload_url = await run_in_threadpool(
+            r2_storage.generate_upload_url,
             key=storage_key,
             content_type=data.mime_type,
             expires_in=3600,
@@ -62,7 +65,8 @@ class AssetService:
         if asset is None:
             return None
 
-        if not r2_storage.object_exists(asset.storage_key):
+        object_exists = await run_in_threadpool(r2_storage.object_exists, asset.storage_key)
+        if not object_exists:
             return None
 
         public_url = r2_storage.get_public_url(asset.storage_key)
@@ -86,6 +90,14 @@ class AssetService:
     async def get_asset(self, user_id: uuid.UUID, asset_id: uuid.UUID) -> Asset | None:
         """Return an asset only if it belongs to the authenticated user."""
         return await self._repo.get_user_asset(user_id, asset_id)
+
+    async def download_asset(self, user_id: uuid.UUID, asset_id: uuid.UUID) -> tuple[Asset, bytes] | None:
+        """Return asset metadata and bytes only for the owning user."""
+        asset = await self._repo.get_user_asset(user_id, asset_id)
+        if asset is None:
+            return None
+        data = await run_in_threadpool(r2_storage.download_bytes, asset.storage_key)
+        return asset, data
 
     def to_response(self, asset: Asset) -> AssetResponse:
         """Serialize an Asset ORM object to an AssetResponse."""

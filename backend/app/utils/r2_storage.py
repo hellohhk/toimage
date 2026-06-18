@@ -12,14 +12,36 @@ import time
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from fastapi import status
 from io import BytesIO
 from typing import Optional
 
 from app.core.config import get_settings
+from app.core.exceptions import AppException, R2_CONFIG_INVALID
 from app.core.logging import Timer, get_logger
 
 logger = get_logger(__name__)
 settings = get_settings()
+
+PLACEHOLDER_R2_ACCOUNT_IDS = {
+    "test-r2-account-id",
+    "your-account-id",
+    "your-cloudflare-account-id",
+}
+PLACEHOLDER_R2_ACCESS_KEY_IDS = {
+    "test-r2-access-key-id",
+    "your-r2-access-key-id",
+    "your-access-key-id",
+}
+PLACEHOLDER_R2_SECRET_ACCESS_KEYS = {
+    "test-r2-secret-access-key",
+    "your-r2-secret-access-key",
+    "your-secret-access-key",
+}
+PLACEHOLDER_R2_PUBLIC_BASE_URLS = {
+    "https://cdn.yourdomain.com",
+    "https://cdn.example.com",
+}
 
 
 class R2Storage:
@@ -28,15 +50,39 @@ class R2Storage:
     def __init__(self) -> None:
         self._client: Optional[boto3.Session] = None
 
+    def validate_config(self) -> None:
+        invalid_fields: list[str] = []
+        if not settings.r2_account_id or settings.r2_account_id in PLACEHOLDER_R2_ACCOUNT_IDS:
+            invalid_fields.append("R2_ACCOUNT_ID")
+        if not settings.r2_access_key_id or settings.r2_access_key_id in PLACEHOLDER_R2_ACCESS_KEY_IDS:
+            invalid_fields.append("R2_ACCESS_KEY_ID")
+        if not settings.r2_secret_access_key or settings.r2_secret_access_key in PLACEHOLDER_R2_SECRET_ACCESS_KEYS:
+            invalid_fields.append("R2_SECRET_ACCESS_KEY")
+        if not settings.r2_bucket:
+            invalid_fields.append("R2_BUCKET")
+        if not settings.r2_public_base_url or settings.r2_public_base_url in PLACEHOLDER_R2_PUBLIC_BASE_URLS:
+            invalid_fields.append("R2_PUBLIC_BASE_URL")
+        if invalid_fields:
+            raise AppException(
+                R2_CONFIG_INVALID,
+                f"R2 storage config is missing or still using placeholder values: {', '.join(invalid_fields)}",
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
     @property
     def client(self):
         if self._client is None:
+            self.validate_config()
             self._client = boto3.client(
                 "s3",
                 endpoint_url=f"https://{settings.r2_account_id}.r2.cloudflarestorage.com",
                 aws_access_key_id=settings.r2_access_key_id,
                 aws_secret_access_key=settings.r2_secret_access_key,
-                config=Config(signature_version="s3v4"),
+                config=Config(
+                    signature_version="s3v4",
+                    connect_timeout=10,
+                    read_timeout=30,
+                ),
                 region_name="auto",
             )
         return self._client
@@ -101,6 +147,7 @@ class R2Storage:
 
     def get_public_url(self, key: str) -> str:
         """Get the public URL for a stored object."""
+        self.validate_config()
         return f"{settings.r2_public_base_url}/{key}"
 
     def delete_object(self, key: str) -> bool:

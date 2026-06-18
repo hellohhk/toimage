@@ -3,6 +3,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, status
+from fastapi.responses import Response
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,16 @@ from app.modules.assets.schemas import (
 from app.modules.assets.service import AssetService
 
 router = APIRouter(prefix="/v1/assets", tags=["assets"])
+
+
+def _download_filename(asset_id: uuid.UUID, mime_type: str) -> str:
+    extension = {
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+    }.get(mime_type.lower(), "png")
+    return f"sx-image-{asset_id}.{extension}"
 
 
 @router.post("/upload-url")
@@ -57,6 +68,33 @@ async def confirm_upload(
             status.HTTP_404_NOT_FOUND,
         )
     return success(result)
+
+
+@router.get("/{asset_id}/download")
+async def download_asset(
+    asset_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Download an owned asset through the backend.
+
+    This avoids frontend dependence on R2 CORS settings and keeps asset access
+    scoped to the authenticated user.
+    """
+    svc = AssetService(session)
+    result = await svc.download_asset(user_id, asset_id)
+    if result is None:
+        raise AppException(ASSET_NOT_FOUND, f"Asset {asset_id} not found", status.HTTP_404_NOT_FOUND)
+    asset, data = result
+    filename = _download_filename(asset.id, asset.mime_type)
+    return Response(
+        content=data,
+        media_type=asset.mime_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
 
 
 @router.get("/{asset_id}")

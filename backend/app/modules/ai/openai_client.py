@@ -25,6 +25,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AppException, openai_api_error, openai_rate_limited
 from app.core.logging import Timer, get_logger
 from app.modules.admin.configs.runtime import load_image_model_runtime_config
+from app.modules.admin.configs.url_utils import normalize_openai_compatible_base_url
 
 logger = get_logger(__name__)
 settings = get_settings()
@@ -90,12 +91,12 @@ class OpenAIImageClient:
             if not runtime.enabled:
                 raise AppException(IMAGE_MODEL_DISABLED, "Image model config is disabled", status.HTTP_500_INTERNAL_SERVER_ERROR)
             self._api_key = runtime.api_key
-            self._base_url = runtime.base_url.strip() or None
+            self._base_url = normalize_openai_compatible_base_url(runtime.base_url) or None
             self._model = runtime.model
             self._timeout_seconds = runtime.timeout_seconds
         else:
             self._api_key = api_key or settings.openai_api_key
-            self._base_url = (base_url or settings.openai_base_url or "").strip() or None
+            self._base_url = normalize_openai_compatible_base_url(base_url or settings.openai_base_url) or None
             self._model = model or settings.openai_image_model
             self._timeout_seconds = timeout_seconds
 
@@ -135,6 +136,29 @@ class OpenAIImageClient:
         }
         if include_response_format:
             kwargs["response_format"] = "b64_json"
+        return kwargs
+
+    def _build_edit_kwargs(
+        self,
+        prompt: str,
+        image_size: str,
+        quality: str,
+        output_format: str,
+        n: int,
+    ) -> dict[str, Any]:
+        kwargs = self._build_common_kwargs(
+            prompt,
+            image_size,
+            quality,
+            output_format,
+            n,
+        )
+        # openai==1.54.5 does not expose ``quality`` on images.edit().
+        # Keep forwarding it for OpenAI-compatible providers via extra_body
+        # without tripping the local SDK method signature.
+        kwargs.pop("quality", None)
+        if quality:
+            kwargs["extra_body"] = {"quality": quality}
         return kwargs
 
     def _parse_response(
@@ -280,7 +304,7 @@ class OpenAIImageClient:
         )
         with Timer() as t:
             try:
-                kwargs = self._build_common_kwargs(
+                kwargs = self._build_edit_kwargs(
                     prompt, image_size, quality, output_format, result_count,
                 )
                 kwargs["prompt"] = prompt
@@ -316,7 +340,7 @@ class OpenAIImageClient:
         )
         with Timer() as t:
             try:
-                kwargs = self._build_common_kwargs(
+                kwargs = self._build_edit_kwargs(
                     prompt, image_size, quality, output_format, result_count,
                 )
 
@@ -357,7 +381,7 @@ class OpenAIImageClient:
         )
         with Timer() as t:
             try:
-                kwargs = self._build_common_kwargs(
+                kwargs = self._build_edit_kwargs(
                     prompt, image_size, quality, output_format, result_count,
                 )
 

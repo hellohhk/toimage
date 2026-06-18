@@ -239,14 +239,16 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
         status: '正在上传 mask.png',
       );
 
-      final jobFuture = JobRepository.instance.createEditImageJob(
-        inputAssetId: originalUpload.assetId,
-        maskAssetId: maskUpload.assetId,
-        prompt: prompt,
-        imageSize: 'auto',
-        quality: _quality,
-        resultCount: 1,
-      );
+      Future<ApiResult<JobModel>> createJob() {
+        return JobRepository.instance.createEditImageJob(
+          inputAssetId: originalUpload.assetId,
+          maskAssetId: maskUpload.assetId,
+          prompt: prompt,
+          imageSize: 'auto',
+          quality: _quality,
+          resultCount: 1,
+        );
+      }
 
       if (!mounted) return;
       setState(() {
@@ -255,7 +257,7 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
       });
       await Navigator.of(context).push<JobModel>(
         MaterialPageRoute(
-            builder: (_) => JobResultScreen(createJob: () => jobFuture)),
+            builder: (_) => JobResultScreen(createJob: createJob)),
       );
     } catch (error) {
       if (!mounted) return;

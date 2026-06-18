@@ -61,7 +61,7 @@ services:
       ALIYUN_SMS_TEMPLATE_CODE: ${ALIYUN_SMS_TEMPLATE_CODE:-}
       ALIYUN_SMS_REGION_ID: ${ALIYUN_SMS_REGION_ID:-cn-hangzhou}
       ALIYUN_SMS_ENDPOINT: ${ALIYUN_SMS_ENDPOINT:-dysmsapi.aliyuncs.com}
-      ENABLED_PAYMENT_PLATFORMS: android
+      ENABLED_PAYMENT_PLATFORMS: ${ENABLED_PAYMENT_PLATFORMS:-android,zpay}
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/image_app
       DB_HOST: postgres
       DB_PORT: "5432"
@@ -97,7 +97,7 @@ services:
       - .:/app
       - pip_cache:/root/.cache/pip
     entrypoint: []
-    command: celery -A app.workers.celery_app worker --loglevel=DEBUG --concurrency=1 --max-tasks-per-child=10
+    command: celery -A app.workers.celery_app worker --loglevel=DEBUG --concurrency=1 --max-tasks-per-child=10 --queues=image_generation,celery
     environment:
       APP_ENV: development
       DEBUG: "true"

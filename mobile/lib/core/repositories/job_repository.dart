@@ -147,7 +147,9 @@ class JobRepository {
       ApiConstants.jobs,
       queryParameters: queryParams.isEmpty ? null : queryParams,
       fromJson: (data) {
-        final list = data is List ? data : (data['items'] as List? ?? []);
+        final list = data is List
+            ? data
+            : (data['jobs'] as List? ?? data['items'] as List? ?? []);
         return list
             .map((e) => JobModel.fromJson(e as Map<String, dynamic>))
             .toList();

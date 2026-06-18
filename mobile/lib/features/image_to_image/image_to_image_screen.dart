@@ -5,6 +5,7 @@ import '../../core/models/asset_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
+import '../../core/repositories/summary_repository.dart';
 import '../../shared/widgets/image_picker_widget.dart' show ImagePickerCard;
 import '../job/job_result_screen.dart';
 
@@ -32,7 +33,13 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   bool _isGenerating = false;
 
   static const _aspectRatios = ['1:1', '4:3', '3:4', '16:9', '9:16'];
-  static const _sizes = ['512x512', '768x768', '1024x1024', '1024x768', '768x1024'];
+  static const _sizes = [
+    '512x512',
+    '768x768',
+    '1024x1024',
+    '1024x768',
+    '768x1024'
+  ];
 
   @override
   void dispose() {
@@ -108,22 +115,29 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
       return;
     }
 
-    final jobFuture = JobRepository.instance.createImageToImageJob(
-      inputAssetId: _uploadResult!.assetId,
-      prompt: _promptCtrl.text.trim(),
-      negativePrompt: _negPromptCtrl.text.trim().isEmpty ? null : _negPromptCtrl.text.trim(),
-      strength: _strength,
-      resultCount: _numImages,
-    );
+    Future<ApiResult<JobModel>> createJob() {
+      return JobRepository.instance.createImageToImageJob(
+        inputAssetId: _uploadResult!.assetId,
+        prompt: _promptCtrl.text.trim(),
+        negativePrompt: _negPromptCtrl.text.trim().isEmpty
+            ? null
+            : _negPromptCtrl.text.trim(),
+        strength: _strength,
+        resultCount: _numImages,
+      );
+    }
 
     if (!mounted) return;
     final result = await Navigator.of(context).push<JobModel>(
       MaterialPageRoute(
-        builder: (_) => JobResultScreen(createJob: () => jobFuture),
+        builder: (_) => JobResultScreen(createJob: createJob),
       ),
     );
 
     if (result != null && mounted) {
+      if (result.status == JobStatus.succeeded) {
+        ref.invalidate(dashboardSummaryProvider);
+      }
       setState(() => _isGenerating = false);
     }
   }
@@ -173,7 +187,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.image_outlined, size: 18, color: theme.colorScheme.primary),
+                      Icon(Icons.image_outlined,
+                          size: 18, color: theme.colorScheme.primary),
                       const SizedBox(width: 8),
                       Text(
                         '上传人物、商品或素材图，生成保持主体特征的新图片',
@@ -199,8 +214,11 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
               controller: _promptCtrl,
               maxLines: 4,
               decoration: InputDecoration(
-                hintText: '描述你想要的图片效果，如：a cat in a space suit, cinematic lighting',
-                hintStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6)),
+                hintText:
+                    '描述你想要的图片效果，如：a cat in a space suit, cinematic lighting',
+                hintStyle: TextStyle(
+                    color: theme.colorScheme.onSurfaceVariant
+                        .withValues(alpha: 0.6)),
                 alignLabelWithHint: true,
               ),
               textCapitalization: TextCapitalization.sentences,
@@ -208,14 +226,17 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
             const SizedBox(height: 12),
 
             // Negative prompt
-            Text('Negative Prompt (optional)', style: theme.textTheme.titleSmall),
+            Text('Negative Prompt (optional)',
+                style: theme.textTheme.titleSmall),
             const SizedBox(height: 8),
             TextField(
               controller: _negPromptCtrl,
               maxLines: 2,
               decoration: InputDecoration(
                 hintText: '排除不要的元素，如：blurry, low quality',
-                hintStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6)),
+                hintStyle: TextStyle(
+                    color: theme.colorScheme.onSurfaceVariant
+                        .withValues(alpha: 0.6)),
                 alignLabelWithHint: true,
               ),
               textCapitalization: TextCapitalization.sentences,
@@ -278,7 +299,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
       placeholder: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.add_photo_alternate_outlined, size: 48, color: theme.colorScheme.primary),
+          Icon(Icons.add_photo_alternate_outlined,
+              size: 48, color: theme.colorScheme.primary),
           const SizedBox(height: 12),
           Text('选择参考图', style: theme.textTheme.bodyMedium),
           const SizedBox(height: 4),
@@ -336,7 +358,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
             overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
             activeTrackColor: theme.colorScheme.primary,
-            inactiveTrackColor: theme.colorScheme.primary.withValues(alpha: 0.15),
+            inactiveTrackColor:
+                theme.colorScheme.primary.withValues(alpha: 0.15),
             thumbColor: theme.colorScheme.primary,
             overlayColor: theme.colorScheme.primary.withValues(alpha: 0.12),
           ),
@@ -449,7 +472,9 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   }
 
   Widget _buildGenerateButton(ThemeData theme) {
-    final canGenerate = _uploadResult != null && _promptCtrl.text.trim().isNotEmpty && !_isGenerating;
+    final canGenerate = _uploadResult != null &&
+        _promptCtrl.text.trim().isNotEmpty &&
+        !_isGenerating;
 
     return SizedBox(
       width: double.infinity,
@@ -459,16 +484,19 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
         style: ElevatedButton.styleFrom(
           backgroundColor: theme.colorScheme.primary,
           foregroundColor: Colors.white,
-          disabledBackgroundColor: theme.colorScheme.primary.withValues(alpha: 0.3),
+          disabledBackgroundColor:
+              theme.colorScheme.primary.withValues(alpha: 0.3),
           disabledForegroundColor: Colors.white.withValues(alpha: 0.6),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           elevation: 0,
         ),
         child: _isGenerating
             ? const SizedBox(
                 width: 22,
                 height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                child: CircularProgressIndicator(
+                    strokeWidth: 2.5, color: Colors.white),
               )
             : Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -478,7 +506,9 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
                   Text(
                     '开始生成',
                     style: theme.textTheme.titleMedium?.copyWith(
-                      color: canGenerate ? Colors.white : Colors.white.withValues(alpha: 0.7),
+                      color: canGenerate
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.7),
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -511,7 +541,8 @@ class _UploadingCard extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Image.memory(meta.bytes!,
+          Image.memory(
+            meta.bytes!,
             fit: BoxFit.cover,
             errorBuilder: (_, __, ___) => const Center(
               child: Icon(Icons.broken_image_outlined, size: 40),
@@ -523,7 +554,8 @@ class _UploadingCard extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+                  CircularProgressIndicator(
+                      color: Colors.white, strokeWidth: 2.5),
                   SizedBox(height: 12),
                   Text(
                     'Uploading to server...',
@@ -567,7 +599,8 @@ class _UploadedPreviewCard extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Image.memory(meta.bytes!,
+          Image.memory(
+            meta.bytes!,
             fit: BoxFit.cover,
             errorBuilder: (_, __, ___) => const Center(
               child: Icon(Icons.broken_image_outlined, size: 40),
@@ -578,7 +611,10 @@ class _UploadedPreviewCard extends StatelessWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Colors.black.withValues(alpha: 0.7)],
+                colors: [
+                  Colors.transparent,
+                  Colors.black.withValues(alpha: 0.7)
+                ],
               ),
             ),
           ),
@@ -610,7 +646,8 @@ class _UploadedPreviewCard extends StatelessWidget {
               child: Row(
                 children: [
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                     decoration: BoxDecoration(
                       color: Colors.green.withValues(alpha: 0.85),
                       borderRadius: BorderRadius.circular(20),
@@ -622,7 +659,10 @@ class _UploadedPreviewCard extends StatelessWidget {
                         SizedBox(width: 4),
                         Text(
                           '已上传',
-                          style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w500),
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500),
                         ),
                       ],
                     ),
@@ -650,7 +690,8 @@ class _UploadErrorCard extends StatelessWidget {
   final ImageMeta? meta;
   final VoidCallback onRetry;
 
-  const _UploadErrorCard({required this.error, this.meta, required this.onRetry});
+  const _UploadErrorCard(
+      {required this.error, this.meta, required this.onRetry});
 
   @override
   Widget build(BuildContext context) {
@@ -662,7 +703,8 @@ class _UploadErrorCard extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
         color: theme.colorScheme.errorContainer.withValues(alpha: 0.3),
-        border: Border.all(color: theme.colorScheme.error.withValues(alpha: 0.3)),
+        border:
+            Border.all(color: theme.colorScheme.error.withValues(alpha: 0.3)),
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -673,7 +715,8 @@ class _UploadErrorCard extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Text(
               error,
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.error),
               textAlign: TextAlign.center,
             ),
           ),
@@ -694,7 +737,8 @@ class _ActionIcon extends StatelessWidget {
   final String tooltip;
   final VoidCallback onTap;
 
-  const _ActionIcon({required this.icon, required this.tooltip, required this.onTap});
+  const _ActionIcon(
+      {required this.icon, required this.tooltip, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -718,7 +762,8 @@ class _CountChip extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
 
-  const _CountChip({required this.value, required this.selected, required this.onTap});
+  const _CountChip(
+      {required this.value, required this.selected, required this.onTap});
 
   @override
   Widget build(BuildContext context) {

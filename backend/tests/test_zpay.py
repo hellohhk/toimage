@@ -304,6 +304,37 @@ def test_admin_payment_filter_accepts_zpay_platform():
 
 
 class TestZpayAPI:
+    @patch("app.modules.billing.router.BillingRepository")
+    def test_user_can_list_credit_transactions(self, mock_repo_cls, client, auth_a, user_a_id):
+        tx_id = uuid.uuid4()
+        job_id = uuid.uuid4()
+        now = datetime.now(timezone.utc)
+        repo = MagicMock()
+        repo.get_transaction_history = AsyncMock(return_value=[
+            MagicMock(
+                id=tx_id,
+                type="consume",
+                amount=-2,
+                balance_after=8,
+                description="Generate image",
+                related_job_id=job_id,
+                related_payment_id=None,
+                created_at=now,
+            )
+        ])
+        mock_repo_cls.return_value = repo
+
+        response = client.get("/v1/billing/credit-transactions?limit=20", headers=auth_a)
+
+        assert response.status_code == 200, response.json()
+        data = response.json()["data"]
+        assert data["items"][0]["id"] == str(tx_id)
+        assert data["items"][0]["delta"] == -2
+        assert data["items"][0]["amount"] == -2
+        assert data["transactions"] == data["items"]
+        assert repo.get_transaction_history.call_args.args[0] == user_a_id
+        assert repo.get_transaction_history.call_args.kwargs["limit"] == 20
+
     @patch("app.modules.billing.zpay_service.ZpayService.create_order")
     def test_create_order_requires_user_token_and_returns_pay_url(self, mock_create_order, client, auth_a, user_a_id):
         order_id = uuid.uuid4()

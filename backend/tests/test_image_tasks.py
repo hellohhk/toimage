@@ -224,6 +224,9 @@ class TestR2StorageBytes:
         orig_client = r2_mod.r2_storage._client
 
         try:
+            r2_mod.settings.r2_account_id = "valid-account-id"
+            r2_mod.settings.r2_access_key_id = "valid-access-key-id"
+            r2_mod.settings.r2_secret_access_key = "valid-secret-access-key"
             r2_mod.settings.r2_bucket = "test-bucket"
             r2_mod.settings.r2_public_base_url = "https://cdn.test.com"
             r2_mod.r2_storage._client = MagicMock()
@@ -249,6 +252,9 @@ class TestR2StorageBytes:
         from app.utils.r2_storage import R2Storage
 
         mock_settings = MagicMock()
+        mock_settings.r2_account_id = "valid-account-id"
+        mock_settings.r2_access_key_id = "valid-access-key-id"
+        mock_settings.r2_secret_access_key = "valid-secret-access-key"
         mock_settings.r2_bucket = "test-bucket"
         mock_settings.r2_public_base_url = "https://cdn.test.com"
         mock_gs.return_value = mock_settings
@@ -266,6 +272,31 @@ class TestR2StorageBytes:
 
         result = storage.download_bytes("users/u1/input/abc.png")
         assert result == b"downloaded-bytes"
+
+    def test_validate_config_rejects_placeholder_values(self):
+        from app.core.exceptions import R2_CONFIG_INVALID
+        from app.utils.r2_storage import R2Storage
+        from app.utils import r2_storage as r2_mod
+
+        orig_settings = r2_mod.settings
+        try:
+            mock_settings = MagicMock()
+            mock_settings.r2_account_id = "test-r2-account-id"
+            mock_settings.r2_access_key_id = "test-r2-access-key-id"
+            mock_settings.r2_secret_access_key = "test-r2-secret-access-key"
+            mock_settings.r2_bucket = "image-app"
+            mock_settings.r2_public_base_url = "https://cdn.yourdomain.com"
+            r2_mod.settings = mock_settings
+
+            with pytest.raises(Exception) as exc_info:
+                R2Storage().validate_config()
+
+            assert exc_info.value.code == R2_CONFIG_INVALID
+            assert "R2_ACCOUNT_ID" in exc_info.value.message
+            assert "R2_SECRET_ACCESS_KEY" in exc_info.value.message
+            assert "test-r2-secret-access-key" not in exc_info.value.message
+        finally:
+            r2_mod.settings = orig_settings
 
 
 # ─── ImageTask base class ───────────────────────────────────────────────────────
@@ -294,6 +325,21 @@ class TestImageTaskConfig:
         assert image_to_image_task.name == "app.workers.image_tasks.image_to_image_task"
         assert multi_image_fusion_task.name == "app.workers.image_tasks.multi_image_fusion_task"
         assert edit_image_task.name == "app.workers.image_tasks.edit_image_task"
+
+    def test_app_exception_error_details_are_preserved(self):
+        from fastapi import status
+
+        from app.core.exceptions import AppException, R2_CONFIG_INVALID
+        from app.workers.image_tasks import _task_error_code, _task_error_message
+
+        exc = AppException(
+            R2_CONFIG_INVALID,
+            "R2 storage config is missing or still using placeholder values: R2_ACCOUNT_ID",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+        assert _task_error_code(exc, "WORKER_TASK_RETRYING") == R2_CONFIG_INVALID
+        assert _task_error_message(exc) == "R2 storage config is missing or still using placeholder values: R2_ACCOUNT_ID"
 
 
 # ─── Task behavior via mocking ──────────────────────────────────────────────────
@@ -377,6 +423,52 @@ class TestTextToImageTask:
         mock_client.generate_text_to_image.assert_called_once()
         mock_upload.assert_called_once()
         mock_session.commit.assert_called()
+
+    @patch("app.workers.image_tasks.r2_storage")
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_invalid_r2_config_fails_before_openai(
+        self,
+        mock_session_fn,
+        mock_client_cls,
+        mock_upload,
+        mock_r2,
+    ):
+        from fastapi import status
+
+        from app.core.exceptions import AppException, R2_CONFIG_INVALID
+        from app.workers.image_tasks import text_to_image_task
+
+        mock_job = MagicMock()
+        mock_job.status = "pending"
+        mock_job.id = uuid.uuid4()
+        mock_job.user_id = uuid.uuid4()
+        mock_job.prompt = "a cat"
+        mock_job.negative_prompt = None
+        mock_job.image_size = "1024x1024"
+        mock_job.quality = "high"
+        mock_job.output_format = "png"
+        mock_job.result_count = 1
+        mock_job.subscription_quota_used = 0
+        mock_job.credits_used = 0
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.scalar_one_or_none.return_value = mock_job
+        mock_session_fn.return_value = mock_session
+        mock_r2.validate_config.side_effect = AppException(
+            R2_CONFIG_INVALID,
+            "R2 storage config is missing or still using placeholder values: R2_ACCOUNT_ID",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+        with pytest.raises(AppException) as exc_info:
+            text_to_image_task("job-123", prompt="a cat")
+
+        assert exc_info.value.code == R2_CONFIG_INVALID
+        mock_client_cls.assert_not_called()
+        mock_upload.assert_not_called()
+        mock_session.rollback.assert_called()
 
 
 class TestEditImageTaskMaskValidation:

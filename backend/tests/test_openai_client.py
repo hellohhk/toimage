@@ -150,6 +150,47 @@ class TestClientConstruction:
         assert client._model == "gpt-image-2-runtime"
         assert MockOpenAI.call_args.kwargs["timeout"] == 77
 
+    def test_root_runtime_base_url_adds_openai_v1_path(self, mock_settings):
+        runtime = MagicMock(
+            enabled=True,
+            api_key="sk-runtime",
+            base_url="https://runtime.example",
+            model="gpt-image-2",
+            timeout_seconds=120,
+        )
+        with patch("app.modules.ai.openai_client.load_image_model_runtime_config", return_value=runtime), \
+             patch("app.modules.ai.openai_client.OpenAI") as MockOpenAI:
+            client = OpenAIImageClient()
+
+        assert client._base_url == "https://runtime.example/v1"
+        assert MockOpenAI.call_args.kwargs["base_url"] == "https://runtime.example/v1"
+
+    def test_custom_runtime_base_url_path_is_preserved(self, mock_settings):
+        runtime = MagicMock(
+            enabled=True,
+            api_key="sk-runtime",
+            base_url="https://runtime.example/openai/v1/",
+            model="gpt-image-2",
+            timeout_seconds=120,
+        )
+        with patch("app.modules.ai.openai_client.load_image_model_runtime_config", return_value=runtime), \
+             patch("app.modules.ai.openai_client.OpenAI") as MockOpenAI:
+            client = OpenAIImageClient()
+
+        assert client._base_url == "https://runtime.example/openai/v1"
+        assert MockOpenAI.call_args.kwargs["base_url"] == "https://runtime.example/openai/v1"
+
+    def test_root_explicit_base_url_adds_openai_v1_path(self):
+        with patch("app.modules.ai.openai_client.OpenAI") as MockOpenAI:
+            client = OpenAIImageClient(
+                api_key="sk-test",
+                model="gpt-image-2",
+                base_url="https://runtime.example/",
+            )
+
+        assert client._base_url == "https://runtime.example/v1"
+        assert MockOpenAI.call_args.kwargs["base_url"] == "https://runtime.example/v1"
+
     def test_runtime_config_missing_api_key_fails(self, mock_settings):
         runtime = MagicMock(
             enabled=True,
@@ -243,6 +284,8 @@ class TestImageToImage:
         call_kwargs = mock_oc.images.edit.call_args.kwargs
         assert call_kwargs["prompt"] == "make it blue"
         assert call_kwargs["model"] == "gpt-image-2"
+        assert "quality" not in call_kwargs
+        assert call_kwargs["extra_body"] == {"quality": "high"}
         assert result.images[0]["mime_type"] == "image/png"
 
     def test_accepts_pathlib_path(self, mock_openai_client):
@@ -279,6 +322,8 @@ class TestMultiImageFusion:
 
         call_kwargs = mock_oc.images.edit.call_args.kwargs
         assert call_kwargs["prompt"] == "blend these"
+        assert "quality" not in call_kwargs
+        assert call_kwargs["extra_body"] == {"quality": "high"}
         assert len(result.images) == 1
 
 
@@ -306,6 +351,8 @@ class TestEditImageWithMask:
         assert call_kwargs["prompt"] == "remove background"
         assert "image" in call_kwargs
         assert "mask" in call_kwargs
+        assert "quality" not in call_kwargs
+        assert call_kwargs["extra_body"] == {"quality": "high"}
 
 
 # ─── Error handling ─────────────────────────────────────────────────────────────

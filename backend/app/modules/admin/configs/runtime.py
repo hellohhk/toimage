@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.database import SessionLocal
 from app.modules.admin.configs.encryption import decrypt_config_value
 from app.modules.admin.configs.secure_schemas import ImageModelInternalConfig, SmtpInternalConfig, ZpayInternalConfig
+from app.modules.admin.configs.url_utils import normalize_openai_compatible_base_url
 from app.modules.admin.models import AppConfig
 
 SMTP_CONFIG_KEY = "smtp"
@@ -52,7 +53,7 @@ def load_image_model_runtime_config() -> ImageModelInternalConfig | None:
         return ImageModelInternalConfig(
             enabled=bool(value.get("enabled", False)),
             provider=str(value.get("provider", "openai_compatible")),
-            base_url=str(value.get("base_url", "")),
+            base_url=normalize_openai_compatible_base_url(str(value.get("base_url", ""))),
             api_key=decrypt_config_value(api_key_ciphertext) if api_key_ciphertext else "",
             model=str(value.get("model", "gpt-image-2")),
             timeout_seconds=int(value.get("timeout_seconds", 120)),

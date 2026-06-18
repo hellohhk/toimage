@@ -7,6 +7,7 @@ from dataclasses import asdict
 from typing import Sequence
 
 from fastapi import status
+from fastapi.concurrency import run_in_threadpool
 from celery import uuid as celery_uuid
 from sqlalchemy import or_, select
 from sqlalchemy.exc import OperationalError
@@ -408,8 +409,14 @@ class JobService:
         ensure_model_file_size("Original image", original_asset.file_size)
         ensure_model_file_size("Mask image", mask_asset.file_size)
 
-        original_bytes = r2_storage.download_bytes(original_asset.storage_key)
-        mask_bytes = r2_storage.download_bytes(mask_asset.storage_key)
+        original_bytes = await run_in_threadpool(
+            r2_storage.download_bytes,
+            original_asset.storage_key,
+        )
+        mask_bytes = await run_in_threadpool(
+            r2_storage.download_bytes,
+            mask_asset.storage_key,
+        )
         validation = validate_brush_mask_pair(original_bytes, mask_bytes)
 
         metadata = {

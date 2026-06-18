@@ -227,6 +227,49 @@ class TestAssetsConfirm:
 
 # ─── 10. Cross-user isolation ────────────────────────────────────────────────
 
+class TestAssetsDownload:
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_download_returns_owned_asset_bytes(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        mock_asset = MagicMock()
+        mock_asset.id = asset_id
+        mock_asset.user_id = user_a_id
+        mock_asset.storage_key = f"users/{user_a_id}/result/{asset_id}.png"
+        mock_asset.mime_type = "image/png"
+
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=mock_asset)
+        mock_r2.download_bytes.return_value = b"image-bytes"
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.get(f"/v1/assets/{asset_id}/download", headers=auth_a)
+
+        assert response.status_code == 200
+        assert response.content == b"image-bytes"
+        assert response.headers["content-type"] == "image/png"
+        assert "attachment" in response.headers["content-disposition"]
+        mock_r2.download_bytes.assert_called_once_with(mock_asset.storage_key)
+
+    @patch("app.modules.assets.service.AssetRepository")
+    def test_download_other_users_asset_returns_404(
+        self, mock_asset_repo_cls, client, auth_b
+    ):
+        asset_id = uuid.uuid4()
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=None)
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.get(f"/v1/assets/{asset_id}/download", headers=auth_b)
+
+        assert response.status_code == 404
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "ASSET_NOT_FOUND"
+
+
 class TestUserIsolation:
     @patch("app.modules.assets.service.AssetRepository")
     def test_user_cannot_access_other_users_asset(
@@ -346,6 +389,10 @@ class TestTextToImage:
 
         # Verify billing was consumed
         mock_billing_svc.check_and_consume_for_job.assert_called_once()
+        mock_job_repo.create_job.assert_awaited_once()
+        create_kwargs = mock_job_repo.create_job.call_args.kwargs
+        assert create_kwargs["subscription_quota_used"] == 0
+        assert create_kwargs["credits_used"] == 2
 
 
 # ─── 6. Jobs — edit_image ───────────────────────────────────────────────────

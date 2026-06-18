@@ -24,6 +24,7 @@ from app.modules.admin.configs.secure_schemas import (
     ZpaySecureConfigResponse,
     ZpaySecureConfigUpdateRequest,
 )
+from app.modules.admin.configs.url_utils import normalize_openai_compatible_base_url
 from app.modules.admin.models import AdminUser, AppConfig
 from app.modules.auth.security import generate_code
 
@@ -241,7 +242,7 @@ class AdminSecureConfigService:
         return ImageModelInternalConfig(
             enabled=bool(value.get("enabled", False)),
             provider=str(value.get("provider", "openai_compatible")),
-            base_url=str(value.get("base_url", "")),
+            base_url=normalize_openai_compatible_base_url(str(value.get("base_url", ""))),
             api_key=self._decrypt_or_empty(str(value.get("api_key_ciphertext", ""))),
             model=str(value.get("model", "gpt-image-2")),
             timeout_seconds=int(value.get("timeout_seconds", 120)),
@@ -343,7 +344,7 @@ class AdminSecureConfigService:
         return {
             "enabled": data.enabled,
             "provider": data.provider,
-            "base_url": data.base_url,
+            "base_url": normalize_openai_compatible_base_url(data.base_url),
             "api_key_ciphertext": api_key_ciphertext,
             "model": data.model,
             "timeout_seconds": data.timeout_seconds,
@@ -408,7 +409,7 @@ class AdminSecureConfigService:
         return ImageModelSecureConfigResponse(
             enabled=bool(value.get("enabled", False)),
             provider=str(value.get("provider", "openai_compatible")),
-            base_url=str(value.get("base_url", "")),
+            base_url=normalize_openai_compatible_base_url(str(value.get("base_url", ""))),
             api_key_configured=bool(api_key_ciphertext),
             api_key_masked=self._masked_api_key(api_key_ciphertext),
             model=str(value.get("model", "gpt-image-2")),

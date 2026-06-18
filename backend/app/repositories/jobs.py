@@ -39,6 +39,8 @@ class JobRepository(BaseRepository[Job]):
         output_format: str = "png",
         result_count: int = 1,
         credits_cost: int = 1,
+        subscription_quota_used: int = 0,
+        credits_used: int = 0,
         metadata: dict | None = None,
     ) -> Job:
         """Create a new pending job."""
@@ -55,6 +57,8 @@ class JobRepository(BaseRepository[Job]):
             output_format=output_format,
             result_count=result_count,
             credits_cost=credits_cost,
+            subscription_quota_used=subscription_quota_used,
+            credits_used=credits_used,
             extra_metadata=metadata,
         )
 

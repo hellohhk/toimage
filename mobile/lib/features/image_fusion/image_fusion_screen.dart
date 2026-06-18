@@ -5,6 +5,7 @@ import '../../core/models/asset_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
+import '../../core/repositories/summary_repository.dart';
 import '../../shared/widgets/image_picker_widget.dart';
 import '../../core/theme/app_theme.dart';
 import '../job/job_result_screen.dart';
@@ -30,7 +31,13 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
   String _size = '1024x1024';
 
   static const _aspectRatios = ['1:1', '4:3', '3:4', '16:9', '9:16'];
-  static const _sizes = ['512x512', '768x768', '1024x1024', '1024x768', '768x1024'];
+  static const _sizes = [
+    '512x512',
+    '768x768',
+    '1024x1024',
+    '1024x768',
+    '768x1024'
+  ];
 
   @override
   void dispose() {
@@ -68,13 +75,13 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
     setState(() {
       _entries[idx] = switch (result) {
         ApiSuccess(data: final data) => _entries[idx].copyWith(
-          uploadState: _UploadState.success,
-          uploadResult: data,
-        ),
+            uploadState: _UploadState.success,
+            uploadResult: data,
+          ),
         ApiError(error: final err) => _entries[idx].copyWith(
-          uploadState: _UploadState.failed,
-          errorMessage: err.message,
-        ),
+            uploadState: _UploadState.failed,
+            errorMessage: err.message,
+          ),
       };
     });
   }
@@ -91,9 +98,9 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
     if (entry.uploadState != _UploadState.failed) return;
 
     setState(() => _entries[idx] = entry.copyWith(
-      uploadState: _UploadState.uploading,
-      errorMessage: null,
-    ));
+          uploadState: _UploadState.uploading,
+          errorMessage: null,
+        ));
 
     _doRetry(idx);
   }
@@ -106,13 +113,13 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
     setState(() {
       _entries[idx] = switch (result) {
         ApiSuccess(data: final data) => _entries[idx].copyWith(
-          uploadState: _UploadState.success,
-          uploadResult: data,
-        ),
+            uploadState: _UploadState.success,
+            uploadResult: data,
+          ),
         ApiError(error: final err) => _entries[idx].copyWith(
-          uploadState: _UploadState.failed,
-          errorMessage: err.message,
-        ),
+            uploadState: _UploadState.failed,
+            errorMessage: err.message,
+          ),
       };
     });
   }
@@ -120,7 +127,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
   // ── Validation ────────────────────────────────────────────────────────
 
   String? _validate() {
-    final successCount = _entries.where((e) => e.uploadState == _UploadState.success).length;
+    final successCount =
+        _entries.where((e) => e.uploadState == _UploadState.success).length;
     if (successCount < _minImages) {
       return '请至少上传 $_minImages 张参考图并等待上传完成';
     }
@@ -144,20 +152,27 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
         .map((e) => e.uploadResult!.assetId)
         .toList();
 
-    final jobFuture = JobRepository.instance.createMultiImageFusionJob(
-      inputAssetIds: assetIds,
-      prompt: _promptCtrl.text.trim(),
-      negativePrompt: _negPromptCtrl.text.trim().isEmpty ? null : _negPromptCtrl.text.trim(),
-    );
+    Future<ApiResult<JobModel>> createJob() {
+      return JobRepository.instance.createMultiImageFusionJob(
+        inputAssetIds: assetIds,
+        prompt: _promptCtrl.text.trim(),
+        negativePrompt: _negPromptCtrl.text.trim().isEmpty
+            ? null
+            : _negPromptCtrl.text.trim(),
+      );
+    }
 
     if (!mounted) return;
     final result = await Navigator.of(context).push<JobModel>(
       MaterialPageRoute(
-        builder: (_) => JobResultScreen(createJob: () => jobFuture),
+        builder: (_) => JobResultScreen(createJob: createJob),
       ),
     );
 
     if (result != null && mounted) {
+      if (result.status == JobStatus.succeeded) {
+        ref.invalidate(dashboardSummaryProvider);
+      }
       setState(() => _isGenerating = false);
     }
   }
@@ -177,7 +192,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final successCount = _entries.where((e) => e.uploadState == _UploadState.success).length;
+    final successCount =
+        _entries.where((e) => e.uploadState == _UploadState.success).length;
 
     return Scaffold(
       appBar: AppBar(
@@ -205,7 +221,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
               ),
               child: Row(
                 children: [
-                  Icon(Icons.layers_outlined, size: 18, color: theme.colorScheme.primary),
+                  Icon(Icons.layers_outlined,
+                      size: 18, color: theme.colorScheme.primary),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -233,7 +250,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
               decoration: InputDecoration(
                 hintText: '描述想要的融合效果，如：人物站在古典建筑前的电影感画面',
                 hintStyle: TextStyle(
-                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+                  color:
+                      theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
                 ),
                 alignLabelWithHint: true,
               ),
@@ -250,7 +268,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
               decoration: InputDecoration(
                 hintText: '排除不要的元素，如：变形、模糊',
                 hintStyle: TextStyle(
-                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+                  color:
+                      theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
                 ),
                 alignLabelWithHint: true,
               ),
@@ -284,7 +303,8 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('参考图（${_entries.length}/$_maxImages）', style: theme.textTheme.titleSmall),
+            Text('参考图（${_entries.length}/$_maxImages）',
+                style: theme.textTheme.titleSmall),
             if (_entries.isNotEmpty)
               Text(
                 '$successCount 张已上传',
@@ -345,7 +365,9 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
           decoration: const InputDecoration(
             contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           ),
-          items: _aspectRatios.map((r) => DropdownMenuItem(value: r, child: Text(r))).toList(),
+          items: _aspectRatios
+              .map((r) => DropdownMenuItem(value: r, child: Text(r)))
+              .toList(),
           onChanged: (v) {
             if (v != null) setState(() => _aspectRatio = v);
           },
@@ -366,7 +388,9 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
           decoration: const InputDecoration(
             contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           ),
-          items: _sizes.map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
+          items: _sizes
+              .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+              .toList(),
           onChanged: (v) {
             if (v != null) setState(() => _size = v);
           },
@@ -376,8 +400,9 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
   }
 
   Widget _buildGenerateButton(ThemeData theme, int successCount) {
-    final canGenerate =
-        successCount >= _minImages && _promptCtrl.text.trim().isNotEmpty && !_isGenerating;
+    final canGenerate = successCount >= _minImages &&
+        _promptCtrl.text.trim().isNotEmpty &&
+        !_isGenerating;
 
     return SizedBox(
       width: double.infinity,
@@ -387,16 +412,19 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
         style: ElevatedButton.styleFrom(
           backgroundColor: theme.colorScheme.primary,
           foregroundColor: Colors.white,
-          disabledBackgroundColor: theme.colorScheme.primary.withValues(alpha: 0.3),
+          disabledBackgroundColor:
+              theme.colorScheme.primary.withValues(alpha: 0.3),
           disabledForegroundColor: Colors.white.withValues(alpha: 0.6),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           elevation: 0,
         ),
         child: _isGenerating
             ? const SizedBox(
                 width: 22,
                 height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                child: CircularProgressIndicator(
+                    strokeWidth: 2.5, color: Colors.white),
               )
             : Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -406,7 +434,9 @@ class _ImageFusionScreenState extends ConsumerState<ImageFusionScreen> {
                   Text(
                     '开始融合',
                     style: theme.textTheme.titleMedium?.copyWith(
-                      color: canGenerate ? Colors.white : Colors.white.withValues(alpha: 0.7),
+                      color: canGenerate
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.7),
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -526,11 +556,13 @@ class _ImageTile extends StatelessWidget {
       return Stack(
         fit: StackFit.expand,
         children: [
-          Image.memory(entry.meta.bytes!,
+          Image.memory(
+            entry.meta.bytes!,
             fit: BoxFit.cover,
             errorBuilder: (_, __, ___) => Container(
               color: theme.colorScheme.surfaceContainerHighest,
-              child: Icon(Icons.broken_image_outlined, color: theme.colorScheme.error),
+              child: Icon(Icons.broken_image_outlined,
+                  color: theme.colorScheme.error),
             ),
           ),
           _TileOverlay(
@@ -538,11 +570,13 @@ class _ImageTile extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.error_outline, color: theme.colorScheme.error, size: 24),
+                Icon(Icons.error_outline,
+                    color: theme.colorScheme.error, size: 24),
                 const SizedBox(height: 4),
                 Text(
                   entry.errorMessage ?? '上传失败',
-                  style: theme.textTheme.labelSmall?.copyWith(color: Colors.white),
+                  style:
+                      theme.textTheme.labelSmall?.copyWith(color: Colors.white),
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 4),
@@ -566,11 +600,13 @@ class _ImageTile extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        Image.memory(entry.meta.bytes!,
+        Image.memory(
+          entry.meta.bytes!,
           fit: BoxFit.cover,
           errorBuilder: (_, __, ___) => Container(
             color: theme.colorScheme.surfaceContainerHighest,
-            child: Icon(Icons.broken_image_outlined, color: theme.colorScheme.error),
+            child: Icon(Icons.broken_image_outlined,
+                color: theme.colorScheme.error),
           ),
         ),
         Positioned(
@@ -583,7 +619,10 @@ class _ImageTile extends StatelessWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Colors.black.withValues(alpha: 0.5)],
+                colors: [
+                  Colors.transparent,
+                  Colors.black.withValues(alpha: 0.5)
+                ],
               ),
             ),
           ),
@@ -630,7 +669,8 @@ class _AddImageTile extends StatelessWidget {
       onTap: onTap,
       child: Container(
         decoration: BoxDecoration(
-          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+          color:
+              theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: theme.colorScheme.outline.withValues(alpha: 0.2),
@@ -687,7 +727,8 @@ class _TileIconButton extends StatelessWidget {
   final Color color;
   final VoidCallback onTap;
 
-  const _TileIconButton({required this.icon, required this.color, required this.onTap});
+  const _TileIconButton(
+      {required this.icon, required this.color, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -728,7 +769,8 @@ class _Badge extends StatelessWidget {
           const SizedBox(width: 3),
           Text(
             label,
-            style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w500),
+            style: const TextStyle(
+                color: Colors.white, fontSize: 10, fontWeight: FontWeight.w500),
           ),
         ],
       ),

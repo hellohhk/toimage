@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from app.workers.celery_app import celery_app
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.exceptions import AppException
 from app.core.logging import get_logger
 from app.modules.jobs.models import Job, JobAsset, JobEvent
 from app.modules.jobs.image_validation import validate_brush_mask_pair
@@ -58,6 +59,14 @@ EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE = (
 
 def _task_logger(job_id: str) -> Any:
     return get_logger("worker", job_id=job_id)
+
+
+def _task_error_code(exc: Exception, fallback: str) -> str:
+    return exc.code if isinstance(exc, AppException) else fallback
+
+
+def _task_error_message(exc: Exception) -> str:
+    return exc.message if isinstance(exc, AppException) else str(exc)
 
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -290,8 +299,8 @@ class ImageTask(Task):
         if job_id:
             _mark_job_failed_sync(
                 job_id,
-                error_code="WORKER_TASK_FAILED",
-                error_message=str(exc),
+                error_code=_task_error_code(exc, "WORKER_TASK_FAILED"),
+                error_message=_task_error_message(exc),
             )
 
     def on_retry(
@@ -309,8 +318,8 @@ class ImageTask(Task):
         if job_id:
             _mark_job_failed_sync(
                 job_id,
-                error_code="WORKER_TASK_RETRYING",
-                error_message=str(exc),
+                error_code=_task_error_code(exc, "WORKER_TASK_RETRYING"),
+                error_message=_task_error_message(exc),
             )
 
 
@@ -451,6 +460,8 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
         _log_event(session, job_id, "worker_started", "text_to_image task started")
         _set_status(session, job, "processing")
         log.info("job_processing", user_id=str(job.user_id))
+
+        r2_storage.validate_config()
 
         # 2. Call OpenAI
         client = OpenAIImageClient()

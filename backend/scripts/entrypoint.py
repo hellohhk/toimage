@@ -35,7 +35,8 @@ def main() -> None:
         # Celery worker — watches all queues; concurrency=2 for CPU-bound image tasks
         sys.exit(subprocess.run(
             ["celery", "-A", "app.workers.celery_app", "worker",
-             "--loglevel=INFO", "--concurrency=2", "--max-tasks-per-child=50"],
+             "--loglevel=INFO", "--concurrency=2", "--max-tasks-per-child=50",
+             "--queues=image_generation,celery"],
             env=my_env(),
         ).returncode)
 

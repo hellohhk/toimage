@@ -13,6 +13,7 @@ from app.core.responses import success
 from app.modules.auth.dependencies import get_current_user_id
 from app.modules.billing.schemas import (
     BillingOrderStatusResponse,
+    CreditTransactionResponse,
     CreditProductResponse,
     IapVerifyRequest,
     IapVerifyResponse,
@@ -85,6 +86,43 @@ async def list_products(
     return success({
         "credit_products": [c.model_dump() for c in credit_products],
         "subscription_products": [s.model_dump() for s in subscription_products],
+    })
+
+
+@router.get("/credit-transactions")
+async def list_credit_transactions(
+    tx_type: str | None = Query(default=None, alias="type"),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    repo = BillingRepository(session)
+    transactions = await repo.get_transaction_history(
+        user_id,
+        tx_type=tx_type,
+        offset=offset,
+        limit=limit,
+    )
+    items = [
+        CreditTransactionResponse(
+            id=str(tx.id),
+            type=tx.type,
+            amount=tx.amount,
+            delta=tx.amount,
+            balance_after=tx.balance_after,
+            description=tx.description,
+            related_job_id=str(tx.related_job_id) if tx.related_job_id else None,
+            related_payment_id=str(tx.related_payment_id) if tx.related_payment_id else None,
+            created_at=tx.created_at,
+        ).model_dump()
+        for tx in transactions
+    ]
+    return success({
+        "items": items,
+        "transactions": items,
+        "offset": offset,
+        "limit": limit,
     })
 
 

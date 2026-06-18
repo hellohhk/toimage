@@ -81,7 +81,7 @@ class AssetRepository {
   /// [onProgress] is called with upload fraction (0.0–1.0) and byte counts.
   Future<ApiResult<void>> _uploadToR2({
     required String uploadUrl,
-    required String filePath,
+    required String mimeType,
     required Uint8List bytes,
     required void Function(UploadProgress progress) onProgress,
   }) async {
@@ -93,7 +93,7 @@ class AssetRepository {
         data: bytes,
         options: Options(
           headers: {
-            'Content-Type': 'application/octet-stream',
+            'Content-Type': mimeType,
             'Content-Length': totalBytes,
           },
           responseType: ResponseType.bytes,
@@ -179,7 +179,7 @@ class AssetRepository {
     // 2. Upload to R2
     final uploadResult = await _uploadToR2(
       uploadUrl: uploadUrlResponse.uploadUrl,
-      filePath: meta.path,
+      mimeType: meta.mimeType,
       bytes: meta.bytes!,
       onProgress: onProgress ?? (_) {},
     );
