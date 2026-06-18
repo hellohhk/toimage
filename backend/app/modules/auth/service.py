@@ -20,7 +20,7 @@ from app.modules.auth.security import (
     verify_code,
     verify_password,
 )
-from app.modules.admin.configs.runtime import load_smtp_runtime_config
+from app.modules.admin.configs.secure_service import AdminSecureConfigService
 from app.modules.admin.configs.secure_mail import SmtpMailer, SmtpRuntimeConfig
 from app.modules.auth.sms import SmsProvider, get_sms_provider
 from app.modules.users.models import LoginLog, RefreshToken, User, VerificationCode
@@ -629,8 +629,8 @@ class AuthService:
         purpose: str,
     ) -> None:
         settings = get_settings()
-        runtime = load_smtp_runtime_config()
-        if runtime is None:
+        runtime = await AdminSecureConfigService(self.session).get_smtp_internal()
+        if not runtime.enabled:
             app_env = settings.app_env.strip().lower()
             if app_env in {"development", "dev"}:
                 # Development-only fallback; never returned to clients.

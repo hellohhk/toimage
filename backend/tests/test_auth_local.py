@@ -17,6 +17,7 @@ from sqlalchemy.pool import NullPool
 from app.core import dependencies as core_dependencies
 from app.core.config import get_settings
 from app.main import app
+from app.modules.admin.configs.secure_schemas import SmtpInternalConfig
 from app.modules.auth import dependencies as auth_dependencies
 from app.modules.auth.security import verify_code
 from app.modules.users.models import LoginLog, User, VerificationCode
@@ -293,6 +294,45 @@ def test_send_email_code_stores_hashed_code(auth_client, auth_session_factory):
         json={"email": "bob@example.com", "purpose": "register"},
     ).json()
     assert "code" not in str(body).lower()
+
+
+def test_send_email_code_uses_async_smtp_config(auth_client):
+    runtime = SmtpInternalConfig(
+        enabled=True,
+        host="smtp.example.com",
+        port=465,
+        username="noreply@example.com",
+        password="smtp-secret",
+        from_email="noreply@example.com",
+        from_name="AI Image App",
+        use_tls=False,
+        use_ssl=True,
+        timeout_seconds=10,
+        code_subject="Code",
+        code_template="Code {code}",
+    )
+
+    with (
+        patch("app.modules.auth.service.generate_code", return_value="123456"),
+        patch(
+            "app.modules.auth.service.AdminSecureConfigService.get_smtp_internal",
+            new_callable=AsyncMock,
+            return_value=runtime,
+        ) as mock_get_smtp,
+        patch("app.modules.admin.configs.secure_mail.SmtpMailer.send_verification_code") as mock_send,
+    ):
+        response = auth_client.post(
+            "/v1/auth/send-email-code",
+            json={"email": "alice@example.com", "purpose": "register"},
+        )
+
+    assert response.status_code == 200, response.text
+    mock_get_smtp.assert_awaited_once()
+    mock_send.assert_called_once_with(
+        to_email="alice@example.com",
+        code="123456",
+        minutes=5,
+    )
 
 
 def test_send_email_code_same_email_resend_is_rate_limited(auth_client):
