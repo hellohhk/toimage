@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
+
 import '../../core/billing/billing_controller.dart';
 import '../../core/constants/api_constants.dart';
 import '../../core/models/billing_model.dart';
-import '../../core/models/user_model.dart';
-import '../../core/theme/app_theme.dart';
+import '../../shared/widgets/app_network_image.dart';
+import '../../shared/widgets/redesign.dart';
 
 class BillingScreen extends ConsumerStatefulWidget {
   const BillingScreen({super.key});
@@ -14,10 +18,11 @@ class BillingScreen extends ConsumerStatefulWidget {
 }
 
 class _BillingScreenState extends ConsumerState<BillingScreen> {
+  String? _activeZpayDialogOrderId;
+
   @override
   void initState() {
     super.initState();
-    // Re-fetch entitlements after returning from store purchase flow.
     ref.listenManual(billingProvider.select((s) => s.purchaseState), (_, next) {
       if (next == PurchaseLoadState.success) {
         _showPurchaseResult(true);
@@ -28,6 +33,12 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
         ref.read(billingProvider.notifier).clearPurchaseState();
       }
     });
+    ref.listenManual(
+      billingProvider.select((s) => s.pendingZpayOrder),
+      (_, next) {
+        if (next != null) _showZpayQrDialog(next);
+      },
+    );
   }
 
   void _showPurchaseResult(bool success, {String? message}) {
@@ -35,43 +46,56 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(message ?? (success ? '购买成功！' : '购买失败，请重试')),
-        backgroundColor: success ? AppTheme.success : Colors.red.shade600,
+        content: Text(message ?? (success ? '购买成功' : '购买失败，请重试')),
+        backgroundColor:
+            success ? RedesignColors.success : RedesignColors.danger,
         behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 3),
       ),
     );
+  }
+
+  Future<void> _showZpayQrDialog(ZpayOrder order) async {
+    if (!mounted || _activeZpayDialogOrderId == order.orderId) return;
+    _activeZpayDialogOrderId = order.orderId;
+    Timer? timer;
+    timer = Timer.periodic(const Duration(seconds: 2), (_) {
+      ref.read(billingProvider.notifier).confirmZpayOrderPaid(order.orderId);
+      if (ref.read(billingProvider).purchaseState == PurchaseLoadState.success) {
+        timer?.cancel();
+        if (Navigator.of(context).canPop()) Navigator.of(context).pop();
+      }
+    });
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('扫码支付'),
+        content: _ZpayQrDialogContent(order: order),
+        actions: [
+          TextButton(
+            onPressed: () {
+              timer?.cancel();
+              Navigator.of(dialogContext).pop();
+            },
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+
+    timer.cancel();
+    _activeZpayDialogOrderId = null;
   }
 
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(billingProvider);
-
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('会员中心'),
-        actions: [
-          if (state.loadState == BillingLoadState.loaded)
-            IconButton(
-              icon: const Icon(Icons.refresh),
-              onPressed: () => ref.read(billingProvider.notifier).refresh(),
-            ),
-          if (state.loadState == BillingLoadState.loaded)
-            PopupMenuButton<String>(
-              icon: const Icon(Icons.more_vert),
-              onSelected: (value) {
-                if (value == 'restore') {
-                  ref.read(billingProvider.notifier).restorePurchases();
-                }
-              },
-              itemBuilder: (_) => [
-                const PopupMenuItem(value: 'restore', child: Text('恢复购买')),
-              ],
-            ),
-        ],
-      ),
+      backgroundColor: RedesignColors.page,
       body: switch (state.loadState) {
-        BillingLoadState.initial || BillingLoadState.loading => const _LoadingBody(),
+        BillingLoadState.initial || BillingLoadState.loading =>
+          const _LoadingBody(),
         BillingLoadState.error => _ErrorBody(
             message: state.errorMessage,
             onRetry: () => ref.read(billingProvider.notifier).load(),
@@ -82,23 +106,72 @@ class _BillingScreenState extends ConsumerState<BillingScreen> {
   }
 }
 
-// ── Loading ─────────────────────────────────────────────────────────────
+class _ZpayQrDialogContent extends StatelessWidget {
+  final ZpayOrder order;
+
+  const _ZpayQrDialogContent({required this.order});
+
+  @override
+  Widget build(BuildContext context) {
+    final qrUrl = order.qrCodeUrl?.trim().isNotEmpty == true
+        ? order.qrCodeUrl!.trim()
+        : order.payUrl.trim();
+    return SizedBox(
+      width: 320,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AspectRatio(
+            aspectRatio: 1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: RedesignColors.page,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: AppNetworkImage(
+                qrUrl,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Icon(Icons.qr_code_2_rounded, size: 96),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            order.outTradeNo,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: order.payUrl.trim().isEmpty
+                  ? null
+                  : () {
+                      final uri = Uri.tryParse(order.payUrl.trim());
+                      if (uri != null) {
+                        launchUrl(uri, mode: LaunchMode.externalApplication);
+                      }
+                    },
+              icon: const Icon(Icons.open_in_new_rounded),
+              label: const Text('打开支付页面'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class _LoadingBody extends StatelessWidget {
   const _LoadingBody();
 
   @override
   Widget build(BuildContext context) {
-    return const Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CircularProgressIndicator(strokeWidth: 2),
-          SizedBox(height: 16),
-          Text('加载中...'),
-        ],
-      ),
-    );
+    return const Center(child: CircularProgressIndicator(strokeWidth: 2));
   }
 }
 
@@ -110,23 +183,19 @@ class _ErrorBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
+    return RedesignPage(
+      child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.cloud_off_outlined, size: 56, color: Theme.of(context).colorScheme.error),
+            const Icon(Icons.cloud_off_outlined,
+                size: 58, color: RedesignColors.danger),
             const SizedBox(height: 16),
-            Text(
-              message ?? '加载失败',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 20),
-            ElevatedButton.icon(
+            Text(message ?? '加载失败', textAlign: TextAlign.center),
+            const SizedBox(height: 18),
+            FilledButton.icon(
               onPressed: onRetry,
-              icon: const Icon(Icons.refresh, size: 18),
+              icon: const Icon(Icons.refresh_rounded),
               label: const Text('重试'),
             ),
           ],
@@ -136,8 +205,6 @@ class _ErrorBody extends StatelessWidget {
   }
 }
 
-// ── Loaded content ─────────────────────────────────────────────────────
-
 class _LoadedBody extends ConsumerWidget {
   const _LoadedBody();
 
@@ -146,155 +213,125 @@ class _LoadedBody extends ConsumerWidget {
     final state = ref.watch(billingProvider);
     return RefreshIndicator(
       onRefresh: () => ref.read(billingProvider.notifier).refresh(),
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          _BalanceCard(state: state),
-          const SizedBox(height: 16),
-          if (state.hasActiveSubscription) ...[
-            _SubscriptionCard(subscription: state.subscription!),
-            const SizedBox(height: 16),
+      child: RedesignPage(
+        padding: EdgeInsets.zero,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 28),
+          children: [
+            _BillingHeader(onRefresh: () => ref.read(billingProvider.notifier).refresh()),
+            const SizedBox(height: 18),
+            _MembershipBanner(state: state),
+            const SizedBox(height: 20),
+            if (state.subscriptionPlans.isNotEmpty) ...[
+              _SubscriptionPlans(plans: state.subscriptionPlans),
+              const SizedBox(height: 22),
+            ],
+            if (state.creditProducts.isNotEmpty) ...[
+              _CreditProducts(products: state.creditProducts),
+              const SizedBox(height: 22),
+            ],
+            _BenefitsTable(state: state),
+            if (state.transactions.isNotEmpty) ...[
+              const SizedBox(height: 22),
+              _Transactions(transactions: state.transactions),
+            ],
           ],
-          if (state.subscriptionPlans.isNotEmpty) ...[
-            _SubscriptionPlansSection(plans: state.subscriptionPlans),
-            const SizedBox(height: 24),
-          ],
-          if (state.creditProducts.isNotEmpty) ...[
-            _CreditProductsSection(products: state.creditProducts),
-            const SizedBox(height: 24),
-          ],
-          if (state.transactions.isNotEmpty) ...[
-            _TransactionsSection(transactions: state.transactions),
-          ],
-          const SizedBox(height: 40),
-        ],
+        ),
       ),
     );
   }
 }
 
-// ── Balance card ────────────────────────────────────────────────────────
+class _BillingHeader extends StatelessWidget {
+  final VoidCallback onRefresh;
 
-class _BalanceCard extends StatelessWidget {
-  final BillingState state;
-
-  const _BalanceCard({required this.state});
+  const _BillingHeader({required this.onRefresh});
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [AppTheme.primaryColor, Color(0xFF8B5CF6)],
+    return Row(
+      children: [
+        const SizedBox(width: 48),
+        Expanded(
+          child: Text(
+            '订阅',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w900,
+                  color: RedesignColors.text,
+                ),
+          ),
         ),
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-            color: AppTheme.primaryColor.withValues(alpha: 0.3),
-            blurRadius: 20,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        IconButton(
+          onPressed: onRefresh,
+          icon: const Icon(Icons.refresh_rounded),
+        ),
+      ],
+    );
+  }
+}
+
+class _MembershipBanner extends StatelessWidget {
+  final BillingState state;
+
+  const _MembershipBanner({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: Stack(
         children: [
-          Row(
-            children: [
-              const Icon(Icons.monetization_on, color: Colors.white70, size: 20),
-              const SizedBox(width: 6),
-              Text(
-                '积分余额',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: Colors.white70,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ],
+          AspectRatio(
+            aspectRatio: 3.33,
+            child: Image.asset(
+              RedesignAssets.subscriptionBanner,
+              fit: BoxFit.cover,
+            ),
           ),
-          const SizedBox(height: 8),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                '${state.creditBalance}',
-                style: const TextStyle(
-                  fontSize: 42,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white,
-                  height: 1,
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    Colors.black.withValues(alpha: 0.58),
+                    Colors.black.withValues(alpha: 0.06),
+                  ],
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
                 ),
               ),
-              const SizedBox(width: 4),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  '积分',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: Colors.white70,
-                    fontWeight: FontWeight.w500,
+            ),
+          ),
+          Positioned(
+            left: 20,
+            top: 0,
+            bottom: 0,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '开通会员，解锁无限创意',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
                   ),
                 ),
-              ),
-            ],
-          ),
-          if (state.hasActiveSubscription) ...[
-            const SizedBox(height: 16),
-            Container(
-              height: 1,
-              color: Colors.white.withValues(alpha: 0.2),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                _StatChip(
-                  icon: Icons.workspace_premium,
-                  label: state.subscription!.plan ?? 'Premium',
-                  color: Colors.amber.shade300,
-                ),
-                const SizedBox(width: 8),
-                _StatChip(
-                  icon: Icons.calendar_month,
-                  label: '本月剩余 ${state.monthlyRemaining} 次',
-                  color: Colors.white.withValues(alpha: 0.7),
+                const SizedBox(height: 8),
+                Text(
+                  state.hasActiveSubscription
+                      ? '当前可用额度 ${state.monthlyRemaining} 张'
+                      : '享受更高额度，更快生成，更强模型',
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ],
             ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _StatChip extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-
-  const _StatChip({required this.icon, required this.label, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 14, color: color),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w500),
           ),
         ],
       ),
@@ -302,429 +339,253 @@ class _StatChip extends StatelessWidget {
   }
 }
 
-// ── Subscription card ────────────────────────────────────────────────────
-
-class _SubscriptionCard extends StatelessWidget {
-  final SubscriptionStatus subscription;
-
-  const _SubscriptionCard({required this.subscription});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final daysLeft = subscription.expiresAt?.difference(DateTime.now()).inDays;
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: theme.colorScheme.outline.withValues(alpha: 0.1)),
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: AppTheme.success.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Icon(Icons.workspace_premium, color: AppTheme.success),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      subscription.plan ?? '订阅中',
-                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                    Text(
-                      daysLeft != null && daysLeft >= 0
-                          ? '剩余 $daysLeft 天 · ${subscription.remainingThisMonth} 次可用'
-                          : '订阅中',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: AppTheme.success.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.check_circle, size: 13, color: AppTheme.success),
-                    const SizedBox(width: 4),
-                    Text(
-                      '已激活',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: AppTheme.success,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          if (subscription.monthlyQuota > 0) ...[
-            const SizedBox(height: 16),
-            _QuotaBar(used: subscription.usedThisMonth, total: subscription.monthlyQuota),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _QuotaBar extends StatelessWidget {
-  final int used;
-  final int total;
-
-  const _QuotaBar({required this.used, required this.total});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final fraction = total > 0 ? (used / total).clamp(0.0, 1.0) : 0.0;
-    final remaining = total - used;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text('本月额度', style: theme.textTheme.labelSmall),
-            Text(
-              '$remaining / $total 次',
-              style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: fraction,
-            minHeight: 6,
-            backgroundColor: theme.colorScheme.primary.withValues(alpha: 0.1),
-            valueColor: AlwaysStoppedAnimation(
-              fraction > 0.85 ? AppTheme.warning : theme.colorScheme.primary,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-// ── Subscription plans ──────────────────────────────────────────────────
-
-class _SubscriptionPlansSection extends StatelessWidget {
+class _SubscriptionPlans extends StatelessWidget {
   final List<SubscriptionPlan> plans;
 
-  const _SubscriptionPlansSection({required this.plans});
+  const _SubscriptionPlans({required this.plans});
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = plans.take(3).toList();
+    return SizedBox(
+      height: 172,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: visible.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 12),
+        itemBuilder: (context, index) => SizedBox(
+          width: 154,
+            child: _PlanCard(
+              plan: visible[index],
+              highlighted: visible[index].isPopular || index == 1,
+            ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlanCard extends ConsumerWidget {
+  final SubscriptionPlan plan;
+  final bool highlighted;
+
+  const _PlanCard({required this.plan, required this.highlighted});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final loading = ref.watch(billingProvider).purchaseState ==
+            PurchaseLoadState.loading &&
+        ref.watch(billingProvider).purchaseProductId == plan.id;
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: loading ? null : () => _startProductPurchase(context, ref, plan.id),
+      child: RGlassCard(
+        padding: const EdgeInsets.all(16),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: highlighted ? RedesignColors.primary : RedesignColors.border,
+          width: highlighted ? 1.6 : 1,
+        ),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  plan.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: RedesignColors.text,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 16,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  plan.priceLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: highlighted
+                        ? RedesignColors.primary
+                        : RedesignColors.text,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 24,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '${plan.monthlyCredits} 张/月',
+                  style: const TextStyle(
+                    color: RedesignColors.muted,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+            if (highlighted)
+              const Positioned(
+                right: -10,
+                top: -28,
+                child: _Badge(label: '推荐'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CreditProducts extends StatelessWidget {
+  final List<CreditProduct> products;
+
+  const _CreditProducts({required this.products});
 
   @override
   Widget build(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('订阅套餐', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-        const SizedBox(height: 12),
-        ...plans.map((p) => Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: _SubscriptionPlanCard(plan: p),
-        )),
-      ],
-    );
-  }
-}
-
-class _SubscriptionPlanCard extends ConsumerWidget {
-  final SubscriptionPlan plan;
-
-  const _SubscriptionPlanCard({required this.plan});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: plan.isPopular
-              ? theme.colorScheme.primary
-              : theme.colorScheme.outline.withValues(alpha: 0.1),
-          width: plan.isPopular ? 1.5 : 1,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          plan.name,
-                          style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        if (plan.isPopular) ...[
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Text(
-                              '热门',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.colorScheme.primary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      plan.description,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    plan.priceLabel,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: theme.colorScheme.primary,
-                    ),
-                  ),
-                  Text(
-                    '/月',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Icon(Icons.auto_awesome, size: 14, color: theme.colorScheme.onSurfaceVariant),
-              const SizedBox(width: 4),
-              Text(
-                '每月 ${plan.monthlyCredits} 积分',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-          if (plan.features.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              children: plan.features.map((f) => _FeatureTag(label: f)).toList(),
-            ),
-          ],
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              onPressed: () => _startProductPurchase(context, ref, plan.id),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: plan.isPopular ? theme.colorScheme.primary : theme.colorScheme.surface,
-                foregroundColor: plan.isPopular ? Colors.white : theme.colorScheme.primary,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: BorderSide(
-                    color: plan.isPopular ? theme.colorScheme.primary : theme.colorScheme.outline.withValues(alpha: 0.3),
-                  ),
-                ),
-              ),
-              child: const Text('订阅'),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ignore: unused_element
-  void _onSubscribe(BuildContext context, SubscriptionPlan plan) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('订阅 ${plan.name} — ${plan.priceLabel}/月（支付功能开发中）'),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-}
-
-// ── Credit products ──────────────────────────────────────────────────────
-
-class _CreditProductsSection extends ConsumerWidget {
-  final List<CreditProduct> products;
-
-  const _CreditProductsSection({required this.products});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(billingProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('积分充值', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-        const SizedBox(height: 12),
+        const RSectionTitle(title: '购买额度'),
+        const SizedBox(height: 10),
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-            childAspectRatio: 0.9,
+            mainAxisSpacing: 12,
+            crossAxisSpacing: 12,
+            childAspectRatio: 1.35,
           ),
           itemCount: products.length,
-          itemBuilder: (context, index) => _CreditProductCard(
-            product: products[index],
-            isLoading: state.purchaseState == PurchaseLoadState.loading &&
-                state.purchaseProductId == products[index].id,
-          ),
+          itemBuilder: (context, index) => _CreditCard(product: products[index]),
         ),
       ],
     );
   }
 }
 
-class _CreditProductCard extends ConsumerWidget {
+class _CreditCard extends ConsumerWidget {
   final CreditProduct product;
-  final bool isLoading;
 
-  const _CreditProductCard({required this.product, this.isLoading = false});
+  const _CreditCard({required this.product});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
-
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
+    final state = ref.watch(billingProvider);
+    final loading = state.purchaseState == PurchaseLoadState.loading &&
+        state.purchaseProductId == product.id;
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: loading ? null : () => _startProductPurchase(context, ref, product.id),
+      child: RGlassCard(
+        padding: const EdgeInsets.all(14),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: product.isPopular
-              ? theme.colorScheme.primary
-              : theme.colorScheme.outline.withValues(alpha: 0.1),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.bolt_rounded, color: RedesignColors.warning),
+                const Spacer(),
+                if (product.isPopular) const _Badge(label: '推荐'),
+              ],
+            ),
+            const Spacer(),
+            Text(
+              '${product.credits} 张',
+              style: const TextStyle(
+                color: RedesignColors.text,
+                fontWeight: FontWeight.w900,
+                fontSize: 20,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              loading ? '处理中...' : product.priceLabel,
+              style: const TextStyle(
+                color: RedesignColors.primary,
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+          ],
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    );
+  }
+}
+
+class _BenefitsTable extends StatelessWidget {
+  final BillingState state;
+
+  const _BenefitsTable({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    return RGlassCard(
+      padding: EdgeInsets.zero,
+      borderRadius: BorderRadius.circular(18),
+      child: const Column(
         children: [
-          Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: AppTheme.accentColor.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(Icons.monetization_on, size: 18, color: AppTheme.accentColor),
-              ),
-              const Spacer(),
-              if (product.isPopular)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    '推荐',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.primary,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 10,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Text(
-            '${product.credits}',
-            style: theme.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          Text(
-            '积分',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+          _BenefitRow('会员权益对比', '免费版', '会员版', '高级会员', header: true),
+          _BenefitRow('每月生成额度', '60 张', '600 张', '无限'),
+          _BenefitRow('单次生成数量', '1 张', '4 张', '8 张'),
+          _BenefitRow('并行任务数', '1', '3', '6'),
+          _BenefitRow('高清画质', '-', '✓', '✓'),
+          _BenefitRow('商业版权', '-', '✓', '✓'),
+          _BenefitRow('客服支持', '基础', '优先', '专属'),
+        ],
+      ),
+    );
+  }
+}
+
+class _BenefitRow extends StatelessWidget {
+  final String name;
+  final String free;
+  final String member;
+  final String premium;
+  final bool header;
+
+  const _BenefitRow(
+    this.name,
+    this.free,
+    this.member,
+    this.premium, {
+    this.header = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      color: header ? RedesignColors.text : RedesignColors.muted,
+      fontWeight: header ? FontWeight.w900 : FontWeight.w700,
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: RedesignColors.border.withValues(alpha: 0.7)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(flex: 3, child: Text(name, style: style)),
+          Expanded(child: Text(free, textAlign: TextAlign.center, style: style)),
+          Expanded(
+            child: Text(
+              member,
+              textAlign: TextAlign.center,
+              style: style.copyWith(color: header ? RedesignColors.primary : null),
             ),
           ),
-          const SizedBox(height: 6),
-          Text(
-            product.name,
-            style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w500),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const Spacer(),
-          SizedBox(
-            width: double.infinity,
-            height: 36,
-            child: ElevatedButton(
-              onPressed: isLoading
-                  ? null
-                  : () => _startProductPurchase(context, ref, product.id),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 0),
-                elevation: 0,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              child: isLoading
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                    )
-                  : Text(
-                      product.priceLabel,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
+          Expanded(
+            child: Text(
+              premium,
+              textAlign: TextAlign.center,
+              style: style.copyWith(color: header ? RedesignColors.primary : null),
             ),
           ),
         ],
@@ -733,7 +594,78 @@ class _CreditProductCard extends ConsumerWidget {
   }
 }
 
-// ── Transactions ────────────────────────────────────────────────────────
+class _Transactions extends StatelessWidget {
+  final List<CreditTransaction> transactions;
+
+  const _Transactions({required this.transactions});
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = transactions.take(5).toList();
+    return Column(
+      children: [
+        const RSectionTitle(title: '积分流水'),
+        const SizedBox(height: 10),
+        RGlassCard(
+          padding: EdgeInsets.zero,
+          borderRadius: BorderRadius.circular(18),
+          child: Column(
+            children: [
+              for (var i = 0; i < visible.length; i++) ...[
+                ListTile(
+                  leading: Icon(
+                    visible[i].isCredit
+                        ? Icons.add_circle_outline_rounded
+                        : Icons.remove_circle_outline_rounded,
+                    color: visible[i].isCredit
+                        ? RedesignColors.success
+                        : RedesignColors.danger,
+                  ),
+                  title: Text(visible[i].description ?? visible[i].type),
+                  trailing: Text(
+                    '${visible[i].isCredit ? '+' : ''}${visible[i].delta}',
+                    style: TextStyle(
+                      color: visible[i].isCredit
+                          ? RedesignColors.success
+                          : RedesignColors.danger,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ),
+                if (i != visible.length - 1) const Divider(height: 1),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Badge extends StatelessWidget {
+  final String label;
+
+  const _Badge({required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: RedesignColors.warning,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontWeight: FontWeight.w900,
+          fontSize: 11,
+        ),
+      ),
+    );
+  }
+}
 
 void _startProductPurchase(BuildContext context, WidgetRef ref, String productId) {
   if (ApiConstants.defaultPaymentPlatform != 'zpay') {
@@ -744,7 +676,9 @@ void _startProductPurchase(BuildContext context, WidgetRef ref, String productId
   _showZpayPayTypeSheet(
     context,
     onSelected: (payType) {
-      ref.read(billingProvider.notifier).purchaseCreditProduct(productId, payType: payType);
+      ref
+          .read(billingProvider.notifier)
+          .purchaseCreditProduct(productId, payType: payType);
     },
   );
 }
@@ -763,7 +697,7 @@ void _showZpayPayTypeSheet(
           children: [
             ListTile(
               leading: const Icon(Icons.account_balance_wallet_outlined),
-              title: const Text('Alipay'),
+              title: const Text('支付宝'),
               onTap: () {
                 Navigator.of(sheetContext).pop();
                 onSelected('alipay');
@@ -771,7 +705,7 @@ void _showZpayPayTypeSheet(
             ),
             ListTile(
               leading: const Icon(Icons.chat_bubble_outline),
-              title: const Text('WeChat Pay'),
+              title: const Text('微信支付'),
               onTap: () {
                 Navigator.of(sheetContext).pop();
                 onSelected('wxpay');
@@ -783,142 +717,4 @@ void _showZpayPayTypeSheet(
       );
     },
   );
-}
-
-class _TransactionsSection extends StatelessWidget {
-  final List<CreditTransaction> transactions;
-
-  const _TransactionsSection({required this.transactions});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text('积分流水', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-            TextButton(
-              onPressed: () {},
-              child: const Text('查看全部'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ...transactions.map((t) => _TransactionTile(transaction: t)),
-      ],
-    );
-  }
-}
-
-class _TransactionTile extends StatelessWidget {
-  final CreditTransaction transaction;
-
-  const _TransactionTile({required this.transaction});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isCredit = transaction.isCredit;
-
-    final (icon, color, label) = _typeInfo(transaction.type);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: theme.colorScheme.outline.withValues(alpha: 0.07)),
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, size: 20, color: color),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  transaction.description ?? label,
-                  style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                Text(
-                  _formatDate(transaction.createdAt),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Text(
-            '${isCredit ? '+' : ''}${transaction.delta}',
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: isCredit ? AppTheme.success : theme.colorScheme.error,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  (IconData, Color, String) _typeInfo(String type) {
-    return switch (type) {
-      'purchase'  => (Icons.shopping_cart_outlined, AppTheme.primaryColor, '购买积分'),
-      'subscription' => (Icons.workspace_premium_outlined, Colors.amber.shade700, '订阅扣费'),
-      'usage'     => (Icons.auto_awesome, AppTheme.accentColor, '生成消耗'),
-      'refund'    => (Icons.replay, AppTheme.warning, '退款退回'),
-      'bonus'     => (Icons.card_giftcard, AppTheme.success, '积分赠送'),
-      _           => (Icons.swap_horiz, Colors.grey, type),
-    };
-  }
-
-  String _formatDate(DateTime dt) {
-    final now = DateTime.now();
-    final diff = now.difference(dt);
-    if (diff.inDays == 0) return '今天 ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
-    if (diff.inDays == 1) return '昨天';
-    if (diff.inDays < 7) return '${diff.inDays} 天前';
-    return '${dt.month}/${dt.day}';
-  }
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────
-
-class _FeatureTag extends StatelessWidget {
-  final String label;
-
-  const _FeatureTag({required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.primary.withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(
-        label,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.primary,
-        ),
-      ),
-    );
-  }
 }

@@ -40,14 +40,9 @@ class TestCalculateJobCost:
         assert calculate_job_cost("edit_image", result_count=1, quality="standard") == 1
         assert calculate_job_cost("edit_image", result_count=1, quality="high") == 2
 
-    def test_multi_image_fusion_standard(self):
-        # base=2 per image, standard=no multiplier
-        assert calculate_job_cost("multi_image_fusion", result_count=1, quality="standard") == 2
-        assert calculate_job_cost("multi_image_fusion", result_count=2, quality="standard") == 4
-
-    def test_multi_image_fusion_high(self):
-        # base=2 * 2 (high) * 2 = 8
-        assert calculate_job_cost("multi_image_fusion", result_count=2, quality="high") == 8
+    def test_multi_image_fusion_is_no_longer_billable(self):
+        with __import__("pytest").raises(ValueError, match="Unknown job type"):
+            calculate_job_cost("multi_image_fusion", result_count=1, quality="standard")
 
     def test_zero_result_count_yields_zero_cost(self):
         assert calculate_job_cost("text_to_image", result_count=0, quality="high") == 0

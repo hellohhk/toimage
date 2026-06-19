@@ -1,6 +1,6 @@
 # AI 图像生成应用 (SuiXin Image)
 
-移动端 + 后端的 AI 图像生成全栈应用，支持文生图、图生图、多图融合、图片编辑，搭配订阅制和积分支付体系。
+Mobile + backend AI image generation app supporting text-to-image, image-to-image, and image editing, with subscriptions and credits.
 
 ---
 
@@ -90,7 +90,7 @@
 | **认证** | `GET /health`, `GET /ready` | 健康检查 / 就绪检查 |
 | **用户** | `POST /v1/auth/*`, `GET /v1/me` | Supabase JWT 验证 |
 | **资产** | `POST /v1/assets/upload-url`, `POST /v1/assets/confirm` | 参考图上传到 R2 |
-| **任务** | `POST /v1/jobs/text-to-image`, `/image-to-image`, `/multi-image-fusion`, `/edit-image` | 创建生成任务 |
+| **任务** | `POST /v1/jobs/text-to-image`, `/image-to-image`, `/edit-image` | 创建生成任务 |
 | | `GET /v1/jobs`, `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel` | 查询 / 取消任务 |
 | **计费** | `GET /v1/me/entitlements`, `GET /v1/me/credits` | 余额和订阅状态 |
 | | `POST /v1/billing/android/verify` | Android IAP 收据验证 |
@@ -105,7 +105,6 @@
 | 首页 | `/` | 功能入口卡片 |
 | 文生图 | `/text-to-image` | 文本生成图像 |
 | 图生图 | `/image-to-image` | 参考图 + 提示词生成 |
-| 多图融合 | `/image-fusion` | 2-4 张图融合 |
 | 图片编辑 | `/image-edit` | 蒙版局部编辑 |
 | 历史记录 | `/history` | 历史生成任务列表 |
 | 任务结果 | `/job/:id` | 任务进度 / 结果展示 |
@@ -174,7 +173,6 @@ image_agent/
     │   │   ├── home/
     │   │   ├── text_to_image/
     │   │   ├── image_to_image/
-    │   │   ├── image_fusion/
     │   │   ├── image_edit/
     │   │   ├── job/            # 轮询状态机 + 结果页
     │   │   ├── history/
@@ -590,7 +588,6 @@ OpenAI 按实际调用的图像数量计费。本系统通过 `calculate_job_cos
 | text_to_image | 1 |
 | image_to_image | 1 |
 | edit_image | 1 |
-| multi_image_fusion | 2 |
 
 > high quality 模式下乘以 2。
 
@@ -828,7 +825,7 @@ docker compose version  # 确认 >= 2.20
 | POST | `/v1/assets/confirm` | 确认上传完成 |
 | POST | `/v1/jobs/text-to-image` | 文生图 |
 | POST | `/v1/jobs/image-to-image` | 图生图 |
-| POST | `/v1/jobs/multi-image-fusion` | 多图融合 |
+| POST | `/v1/jobs/multi-image-fusion` | Disabled; returns 410 FEATURE_DISABLED |
 | POST | `/v1/jobs/edit-image` | 图片编辑 |
 | POST | `/v1/jobs/{id}/cancel` | 取消任务（仅 pending/queued） |
 | GET | `/v1/jobs` | 任务列表 |

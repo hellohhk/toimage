@@ -19,6 +19,7 @@ Future<ImageSaveResult> saveImageFromUrl({
   required String url,
   String? assetId,
   int? index,
+  String? downloadPath,
 }) async {
   final trimmedUrl = url.trim();
   if (trimmedUrl.isEmpty) {

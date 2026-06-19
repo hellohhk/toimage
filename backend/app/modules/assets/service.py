@@ -1,5 +1,6 @@
 """Business logic for asset-related operations."""
 
+import hashlib
 import uuid
 
 from fastapi.concurrency import run_in_threadpool
@@ -11,6 +12,7 @@ from app.modules.assets.schemas import (
     CreateUploadURLResponse,
     ConfirmUploadRequest,
     ConfirmUploadResponse,
+    DirectUploadResponse,
     AssetResponse,
 )
 from app.repositories.assets import AssetRepository
@@ -85,6 +87,49 @@ class AssetService:
             width=data.width,
             height=data.height,
             file_size=asset.file_size,
+        )
+
+    async def direct_upload(
+        self,
+        user_id: uuid.UUID,
+        *,
+        asset_type: str,
+        filename: str,
+        mime_type: str,
+        data: bytes,
+        width: int,
+        height: int,
+    ) -> DirectUploadResponse:
+        """Upload an asset through the backend as a web fallback."""
+        asset_id = uuid.uuid4()
+        storage_key = r2_storage.generate_storage_key(
+            str(user_id), str(asset_id), filename, asset_type
+        )
+        public_url = await run_in_threadpool(
+            r2_storage.upload_bytes,
+            data,
+            storage_key,
+            mime_type,
+        )
+        checksum = hashlib.md5(data).hexdigest()
+        asset = await self._repo.create_asset(
+            user_id=user_id,
+            type=asset_type,
+            storage_bucket=settings.r2_bucket,
+            storage_key=storage_key,
+            mime_type=mime_type,
+            public_url=public_url,
+            width=width,
+            height=height,
+            file_size=len(data),
+            checksum=checksum,
+        )
+        return DirectUploadResponse(
+            asset_id=asset.id,
+            public_url=public_url,
+            width=width,
+            height=height,
+            file_size=len(data),
         )
 
     async def get_asset(self, user_id: uuid.UUID, asset_id: uuid.UUID) -> Asset | None:

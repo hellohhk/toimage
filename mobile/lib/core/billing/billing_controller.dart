@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../api/api_result.dart';
 import '../constants/api_constants.dart';
@@ -22,6 +23,7 @@ class BillingState {
   final PurchaseLoadState purchaseState;
   final String? purchaseProductId;
   final String? purchaseMessage;
+  final ZpayOrder? pendingZpayOrder;
 
   const BillingState({
     this.loadState = BillingLoadState.initial,
@@ -34,6 +36,7 @@ class BillingState {
     this.purchaseState = PurchaseLoadState.idle,
     this.purchaseProductId,
     this.purchaseMessage,
+    this.pendingZpayOrder,
   });
 
   int get creditBalance => entitlements?.creditBalance ?? 0;
@@ -52,6 +55,8 @@ class BillingState {
     PurchaseLoadState? purchaseState,
     String? purchaseProductId,
     String? purchaseMessage,
+    ZpayOrder? pendingZpayOrder,
+    bool clearPendingZpayOrder = false,
   }) {
     return BillingState(
       loadState: loadState ?? this.loadState,
@@ -64,6 +69,9 @@ class BillingState {
       purchaseState: purchaseState ?? this.purchaseState,
       purchaseProductId: purchaseProductId,
       purchaseMessage: purchaseMessage,
+      pendingZpayOrder: clearPendingZpayOrder
+          ? null
+          : pendingZpayOrder ?? this.pendingZpayOrder,
     );
   }
 }
@@ -83,14 +91,16 @@ class BillingController extends StateNotifier<BillingState> {
   Future<void> load() async {
     state = state.copyWith(loadState: BillingLoadState.loading);
 
-    final entitlementsResult = await BillingRepository.instance.getEntitlements();
+    final entitlementsResult =
+        await BillingRepository.instance.getEntitlements();
     final productsResult = await BillingRepository.instance.getCreditProducts(
       platform: ApiConstants.defaultPaymentPlatform,
     );
     final plansResult = await BillingRepository.instance.getSubscriptionPlans(
       platform: ApiConstants.defaultPaymentPlatform,
     );
-    final transactionsResult = await BillingRepository.instance.getCreditTransactions(limit: 20);
+    final transactionsResult =
+        await BillingRepository.instance.getCreditTransactions(limit: 20);
     final storeProducts = await _billingService.loadProducts();
 
     String? errorMsg;
@@ -100,24 +110,33 @@ class BillingController extends StateNotifier<BillingState> {
     List<CreditTransaction> transactions = [];
 
     switch (entitlementsResult) {
-      case ApiSuccess(data: final e): entitlements = e;
-      case ApiError(error: final e): errorMsg ??= e.message;
+      case ApiSuccess(data: final e):
+        entitlements = e;
+      case ApiError(error: final e):
+        errorMsg ??= e.message;
     }
     switch (productsResult) {
-      case ApiSuccess(data: final p): products = p;
-      case ApiError(error: final e): errorMsg ??= e.message;
+      case ApiSuccess(data: final p):
+        products = p;
+      case ApiError(error: final e):
+        errorMsg ??= e.message;
     }
     switch (plansResult) {
-      case ApiSuccess(data: final s): plans = s;
-      case ApiError(error: final e): errorMsg ??= e.message;
+      case ApiSuccess(data: final s):
+        plans = s;
+      case ApiError(error: final e):
+        errorMsg ??= e.message;
     }
     switch (transactionsResult) {
-      case ApiSuccess(data: final t): transactions = t;
-      case ApiError(error: final e): errorMsg ??= e.message;
+      case ApiSuccess(data: final t):
+        transactions = t;
+      case ApiError(error: final e):
+        errorMsg ??= e.message;
     }
 
     state = state.copyWith(
-      loadState: errorMsg != null ? BillingLoadState.error : BillingLoadState.loaded,
+      loadState:
+          errorMsg != null ? BillingLoadState.error : BillingLoadState.loaded,
       entitlements: entitlements,
       creditProducts: products,
       subscriptionPlans: plans,
@@ -130,17 +149,23 @@ class BillingController extends StateNotifier<BillingState> {
   Future<void> refresh() => load();
 
   /// Initiate purchase for a credit product. Updates purchaseState for UI feedback.
-  Future<void> purchaseCreditProduct(String backendProductId, {String payType = 'alipay'}) async {
+  Future<void> purchaseCreditProduct(String backendProductId,
+      {String payType = 'alipay'}) async {
     if (state.purchaseState == PurchaseLoadState.loading) return;
 
     state = state.copyWith(
       purchaseState: PurchaseLoadState.loading,
       purchaseProductId: backendProductId,
       purchaseMessage: null,
+      clearPendingZpayOrder: true,
     );
 
     final result = ApiConstants.defaultPaymentPlatform == 'zpay'
-        ? await _billingService.purchaseWithZpay(backendProductId: backendProductId, payType: payType)
+        ? await _billingService.purchaseWithZpay(
+            backendProductId: backendProductId,
+            payType: payType,
+            paymentMode: kIsWeb ? 'api' : 'page',
+          )
         : await _billingService.purchase(backendProductId);
 
     switch (result.status) {
@@ -166,7 +191,8 @@ class BillingController extends StateNotifier<BillingState> {
       case AppPurchaseStatus.pending:
         state = state.copyWith(
           purchaseState: PurchaseLoadState.loading,
-          purchaseMessage: '购买待确认，请稍候…',
+          purchaseMessage: result.errorMessage ?? 'Payment pending.',
+          pendingZpayOrder: result.zpayOrder,
         );
 
       case AppPurchaseStatus.backendError:
@@ -175,6 +201,27 @@ class BillingController extends StateNotifier<BillingState> {
           purchaseState: PurchaseLoadState.error,
           purchaseMessage: result.errorMessage ?? '购买失败，请重试',
         );
+    }
+  }
+
+  Future<void> confirmZpayOrderPaid(String orderId) async {
+    final result = await BillingRepository.instance.getOrderStatus(orderId);
+    if (result case ApiSuccess(data: final status)) {
+      if (!status.isPaid) return;
+      state = state.copyWith(
+        purchaseState: PurchaseLoadState.success,
+        purchaseMessage: 'Purchase successful.',
+        clearPendingZpayOrder: true,
+      );
+      await _refreshEntitlements();
+      return;
+    }
+
+    if (result case ApiError(error: final error)) {
+      state = state.copyWith(
+        purchaseState: PurchaseLoadState.error,
+        purchaseMessage: error.message,
+      );
     }
   }
 
@@ -214,6 +261,7 @@ class BillingController extends StateNotifier<BillingState> {
   }
 }
 
-final billingProvider = StateNotifierProvider<BillingController, BillingState>((ref) {
+final billingProvider =
+    StateNotifierProvider<BillingController, BillingState>((ref) {
   return BillingController();
 });

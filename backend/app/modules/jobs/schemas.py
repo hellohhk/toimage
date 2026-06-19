@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 
 # ─── Shared config ────────────────────────────────────────────────────────────────
@@ -21,6 +21,7 @@ class _JobBaseRequest(BaseModel):
     model_config = _job_config
 
     prompt: str = Field(..., min_length=1, max_length=4000)
+    prompt_blocks: dict | None = None
     negative_prompt: str | None = Field(None, max_length=2000)
     aspect_ratio: str = Field("1:1")
     image_size: str = Field("1024x1024")
@@ -42,21 +43,32 @@ class TextToImageRequest(_JobBaseRequest):
 class ImageToImageRequest(_JobBaseRequest):
     """POST /v1/jobs/image-to-image"""
 
-    reference_asset_id: UUID = Field(..., description="UUID of the reference image asset")
+    reference_asset_id: UUID | None = Field(
+        None,
+        description="Legacy single reference image asset UUID",
+    )
+    reference_asset_ids: list[UUID] | None = Field(
+        None,
+        min_length=1,
+        max_length=4,
+        description="Reference image asset UUIDs, up to 4 for the app UI",
+    )
     reference_strength: float = Field(0.75, ge=0.0, le=1.0, description="How strongly to follow the reference (0–1)")
 
-
-# ─── Multi-image-fusion ──────────────────────────────────────────────────────────
-
-class MultiImageFusionRequest(_JobBaseRequest):
-    """POST /v1/jobs/multi-image-fusion"""
-
-    reference_asset_ids: list[UUID] = Field(
-        ...,
-        min_length=2,
-        max_length=4,
-        description="2–4 reference image UUIDs",
-    )
+    @model_validator(mode="after")
+    def normalize_reference_assets(self) -> "ImageToImageRequest":
+        ids = self.reference_asset_ids
+        if ids is None:
+            ids = [self.reference_asset_id] if self.reference_asset_id is not None else []
+        if not ids:
+            raise ValueError("At least one reference image is required")
+        if len(ids) > 4:
+            raise ValueError("At most 4 reference images are supported")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Reference images must be unique")
+        self.reference_asset_ids = ids
+        self.reference_asset_id = ids[0]
+        return self
 
 
 # ─── Edit-image ─────────────────────────────────────────────────────────────────────────────

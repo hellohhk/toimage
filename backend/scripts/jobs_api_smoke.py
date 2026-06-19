@@ -161,16 +161,11 @@ def check_create_image_to_image():
     return code
 
 
-def check_create_multi_image_fusion():
-    banner("POST /v1/jobs/multi-image-fusion (validation: <2 assets -> 422)")
+def check_create_multi_image_fusion_disabled():
+    banner("POST /v1/jobs/multi-image-fusion (disabled -> 410)")
     payload = {
-        "reference_asset_ids": [str(uuid.uuid4())],
+        "reference_asset_ids": [str(uuid.uuid4()), str(uuid.uuid4())],
         "prompt": "Blend these images",
-        "aspect_ratio": "1:1",
-        "image_size": "512x512",
-        "quality": "high",
-        "output_format": "png",
-        "result_count": 1,
     }
     code, body = curl("POST", "/v1/jobs/multi-image-fusion", body=payload)
     print(f"  HTTP {code}")
@@ -178,9 +173,8 @@ def check_create_multi_image_fusion():
     if code in (0, 401):
         print("  SKIP")
         return
-    if code not in (400, 422):
-        print(f"  WARN: unexpected {code}, expected 400 or 422")
-
+    if code != 410:
+        print(f"  WARN: unexpected {code}, expected 410")
 
 def check_create_edit_image():
     banner("POST /v1/jobs/edit-image (validation: missing mask -> 422)")
@@ -315,7 +309,7 @@ def main() -> None:
     cost = check_estimate_cost()
     job_id, task_id = check_create_text_to_image()
     check_create_image_to_image()
-    check_create_multi_image_fusion()
+    check_create_multi_image_fusion_disabled()
     check_create_edit_image()
     check_get_job(job_id)
     check_list_jobs()

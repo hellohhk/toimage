@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from fastapi.responses import Response
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,11 +16,16 @@ from app.modules.assets.schemas import (
     CreateUploadURLResponse,
     ConfirmUploadRequest,
     ConfirmUploadResponse,
+    DirectUploadResponse,
     AssetResponse,
+    ALLOWED_MIME_TYPES,
+    DEFAULT_MAX_FILE_SIZE,
 )
 from app.modules.assets.service import AssetService
 
 router = APIRouter(prefix="/v1/assets", tags=["assets"])
+
+ALLOWED_ASSET_TYPES = {"original", "reference", "mask"}
 
 
 def _download_filename(asset_id: uuid.UUID, mime_type: str) -> str:
@@ -67,6 +72,62 @@ async def confirm_upload(
             f"Asset {data.asset_id} not found or upload not yet visible in R2",
             status.HTTP_404_NOT_FOUND,
         )
+    return success(result)
+
+
+@router.post("/upload")
+async def direct_upload(
+    type: str = Form(...),
+    width: int = Form(...),
+    height: int = Form(...),
+    file: UploadFile = File(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Upload an owned asset through the backend.
+
+    This is a fallback for browser clients that cannot PUT directly to R2 due
+    to object-storage CORS/network restrictions. It keeps the same R2-backed
+    asset model and still requires a normal user JWT.
+    """
+    if type not in ALLOWED_ASSET_TYPES:
+        raise AppException(
+            "INVALID_ASSET_TYPE",
+            f"Unsupported asset type '{type}'",
+            status.HTTP_400_BAD_REQUEST,
+        )
+    mime_type = file.content_type or "application/octet-stream"
+    if mime_type not in ALLOWED_MIME_TYPES:
+        raise AppException(
+            "INVALID_IMAGE_FORMAT",
+            f"Unsupported mime type '{mime_type}'",
+            status.HTTP_400_BAD_REQUEST,
+        )
+    if width <= 0 or width > 8192 or height <= 0 or height > 8192:
+        raise AppException(
+            "INVALID_IMAGE_SIZE",
+            "Image dimensions are invalid",
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    data = await file.read()
+    if not data or len(data) > DEFAULT_MAX_FILE_SIZE:
+        raise AppException(
+            "INVALID_FILE_SIZE",
+            "File is empty or too large",
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    svc = AssetService(session)
+    result = await svc.direct_upload(
+        user_id,
+        asset_type=type,
+        filename=file.filename or "upload.png",
+        mime_type=mime_type,
+        data=data,
+        width=width,
+        height=height,
+    )
     return success(result)
 
 

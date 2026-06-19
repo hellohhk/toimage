@@ -109,6 +109,7 @@ class ZpayCreateOrderRequest(BaseModel):
 
     product_id: str = Field(min_length=1, max_length=255)
     pay_type: str = Field(default="alipay", min_length=1, max_length=32)
+    payment_mode: str = Field(default="page", pattern="^(page|api)$")
 
 
 class ZpayCreateOrderResponse(BaseModel):
@@ -119,6 +120,8 @@ class ZpayCreateOrderResponse(BaseModel):
     order_id: str
     out_trade_no: str
     pay_url: str
+    payment_mode: str = "page"
+    qr_code_url: str | None = None
 
 
 class BillingOrderStatusResponse(BaseModel):

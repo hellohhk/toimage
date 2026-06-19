@@ -1,31 +1,37 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
 import '../../core/api/api_result.dart';
+import '../../core/constants/api_constants.dart';
 import '../../core/models/asset_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
 import '../../core/repositories/summary_repository.dart';
-import '../../core/theme/app_theme.dart';
+import '../../core/services/image_save/image_save_service.dart';
+import '../../shared/widgets/app_network_image.dart';
 import '../../shared/widgets/image_picker_widget.dart';
+import '../../shared/widgets/prompt_helper_section.dart';
+import '../../shared/widgets/redesign.dart';
 import '../job/job_result_screen.dart';
 
 enum CreateMode {
-  textToImage('text_to_image', '文字生图', Icons.text_fields_rounded, '用文字直接生成图片'),
+  textToImage(
+      'text_to_image', '文生图', Icons.text_fields_rounded, '通过文字描述生成精美图片'),
   imageToImage(
-      'image_to_image', '参考图生成', Icons.transform_rounded, '上传一张参考图再改造'),
-  multiImageFusion(
-      'multi_image_fusion', '多图融合', Icons.layers_rounded, '2-4 张图片融合成新作品'),
-  editImage('edit_image', '局部编辑', Icons.edit_rounded, '原图 + 遮罩图定向修改');
+      'image_to_image', '图生图', Icons.image_search_rounded, '上传参考图生成相关图片'),
+  editImage('edit_image', '图片编辑', Icons.edit_rounded, '涂抹图片局部后定向修改');
 
   final String value;
   final String label;
   final IconData icon;
   final String description;
+
   const CreateMode(this.value, this.label, this.icon, this.description);
 
   static CreateMode fromValue(String? value) {
+    if (value == 'multi_image_fusion') return CreateMode.textToImage;
     return CreateMode.values.firstWhere(
       (mode) => mode.value == value,
       orElse: () => CreateMode.textToImage,
@@ -37,8 +43,11 @@ class CreateWorkspaceScreen extends ConsumerStatefulWidget {
   final String? initialMode;
   final String? initialPrompt;
 
-  const CreateWorkspaceScreen(
-      {super.key, this.initialMode, this.initialPrompt});
+  const CreateWorkspaceScreen({
+    super.key,
+    this.initialMode,
+    this.initialPrompt,
+  });
 
   @override
   ConsumerState<CreateWorkspaceScreen> createState() =>
@@ -50,14 +59,19 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   late final TextEditingController _promptCtrl;
   final _negativePromptCtrl = TextEditingController();
   final List<_UploadEntry> _uploads = [];
+  Map<String, dynamic>? _promptBlocks;
+  int _promptHelperResetKey = 0;
 
   String _aspectRatio = '1:1';
   String _imageSize = '1024x1024';
   String _quality = 'high';
   int _resultCount = 1;
   bool _isUploading = false;
+  JobModel? _lastResult;
+  bool _saving = false;
 
-  static const _aspectRatios = ['1:1', '4:3', '3:4', '16:9', '9:16'];
+  static const int _maxReferenceImages = 4;
+  static const _aspectRatios = ['1:1', '3:4', '4:3', '9:16', '16:9'];
   static const _sizes = ['768x768', '1024x1024', '1024x768', '768x1024'];
 
   @override
@@ -70,17 +84,16 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   @override
   void didUpdateWidget(covariant CreateWorkspaceScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-
     final nextMode = CreateMode.fromValue(widget.initialMode);
     final modeChanged = nextMode != _mode;
     final promptChanged = widget.initialPrompt != oldWidget.initialPrompt;
-
     if (!modeChanged && !promptChanged) return;
 
     setState(() {
       if (modeChanged) {
         _mode = nextMode;
         _uploads.clear();
+        _lastResult = null;
       }
       if (promptChanged && widget.initialPrompt != null) {
         _promptCtrl.text = widget.initialPrompt!;
@@ -97,62 +110,76 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Scaffold(
-      backgroundColor: theme.scaffoldBackgroundColor,
-      body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: () async => setState(() {}),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
-            children: [
-              _Header(mode: _mode),
-              const SizedBox(height: 18),
-              _ModeSelector(
-                selected: _mode,
-                onChanged: _setMode,
-              ),
-              const SizedBox(height: 18),
-              _PromptCard(
-                promptCtrl: _promptCtrl,
-                negativePromptCtrl: _negativePromptCtrl,
-              ),
-              const SizedBox(height: 18),
-              if (_mode != CreateMode.textToImage) ...[
-                _ReferenceUploadCard(
-                  mode: _mode,
-                  uploads: _uploads,
-                  isUploading: _isUploading,
-                  onAdd: _pickAndUpload,
-                  onRemove: (id) =>
-                      setState(() => _uploads.removeWhere((e) => e.id == id)),
-                ),
-                const SizedBox(height: 18),
-              ],
-              _SettingsCard(
-                aspectRatio: _aspectRatio,
-                imageSize: _imageSize,
-                quality: _quality,
-                resultCount: _resultCount,
-                aspectRatios: _aspectRatios,
-                sizes: _sizes,
-                onAspectRatioChanged: (value) =>
-                    setState(() => _aspectRatio = value),
-                onSizeChanged: (value) => setState(() => _imageSize = value),
-                onQualityChanged: (value) => setState(() => _quality = value),
-                onResultCountChanged: (value) =>
-                    setState(() => _resultCount = value),
+      backgroundColor: RedesignColors.page,
+      body: RedesignPage(
+        padding: EdgeInsets.zero,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 28),
+          children: [
+            _WorkspaceHeader(
+              mode: _mode,
+              onClear: _clearWorkspace,
+            ),
+            const SizedBox(height: 14),
+            _ModeTabs(selected: _mode, onChanged: _setMode),
+            const SizedBox(height: 20),
+            if (_mode != CreateMode.textToImage) ...[
+              _ReferenceUploadPanel(
+                mode: _mode,
+                uploads: _uploads,
+                isUploading: _isUploading,
+                onAdd: _pickAndUpload,
+                onRemove: (id) =>
+                    setState(() => _uploads.removeWhere((e) => e.id == id)),
               ),
               const SizedBox(height: 20),
-              _GenerateButton(
-                mode: _mode,
-                isBusy: _isUploading,
-                creditsCost:
-                    _quality == 'high' ? _resultCount * 2 : _resultCount,
-                onPressed: _generate,
-              ),
             ],
-          ),
+            _PromptPanel(
+              helperKey: ValueKey(_promptHelperResetKey),
+              mode: _mode,
+              promptCtrl: _promptCtrl,
+              negativePromptCtrl: _negativePromptCtrl,
+              onPromptBlocksChanged: (value) =>
+                  setState(() => _promptBlocks = value),
+            ),
+            const SizedBox(height: 20),
+            _SettingsPanel(
+              aspectRatio: _aspectRatio,
+              imageSize: _imageSize,
+              quality: _quality,
+              resultCount: _resultCount,
+              aspectRatios: _aspectRatios,
+              sizes: _sizes,
+              onAspectRatioChanged: (value) =>
+                  setState(() => _aspectRatio = value),
+              onSizeChanged: (value) => setState(() => _imageSize = value),
+              onQualityChanged: (value) => setState(() => _quality = value),
+              onResultCountChanged: (value) =>
+                  setState(() => _resultCount = value),
+            ),
+            const SizedBox(height: 20),
+            _ResultPreviewPanel(
+              job: _lastResult,
+              saving: _saving,
+              onRegenerate: _generate,
+              onDownload: _saveFirstResult,
+            ),
+            const SizedBox(height: 16),
+            RGradientButton(
+              onPressed: _isUploading ? null : _generate,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(_isUploading
+                      ? Icons.cloud_upload_outlined
+                      : Icons.auto_awesome_rounded),
+                  const SizedBox(width: 10),
+                  Text(_isUploading ? '上传中...' : '立即生成'),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -160,25 +187,39 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
 
   void _setMode(CreateMode mode) {
     if (mode == _mode) return;
-
     if (mode == CreateMode.editImage) {
       context.go('/image-edit');
       return;
     }
-
     setState(() {
       _mode = mode;
       _uploads.clear();
+      _promptBlocks = null;
+      _promptHelperResetKey++;
+      _lastResult = null;
     });
-
     context.go('/create?mode=${mode.value}');
+  }
+
+  void _clearWorkspace() {
+    setState(() {
+      _promptCtrl.clear();
+      _negativePromptCtrl.clear();
+      _uploads.clear();
+      _promptBlocks = null;
+      _promptHelperResetKey++;
+      _lastResult = null;
+      _aspectRatio = '1:1';
+      _imageSize = '1024x1024';
+      _quality = 'high';
+      _resultCount = 1;
+    });
   }
 
   Future<void> _pickAndUpload() async {
     if (_isUploading) return;
-    final max = _mode == CreateMode.multiImageFusion ? 4 : 2;
-    if (_uploads.length >= max) {
-      _showError('当前模式最多上传 $max 张图片');
+    if (_uploads.length >= _maxReferenceImages) {
+      _showError('最多上传 4 张参考图');
       return;
     }
 
@@ -188,13 +229,14 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     setState(() {
       _isUploading = true;
-      _uploads
-          .add(_UploadEntry(id: id, meta: meta, state: _UploadState.uploading));
+      _uploads.add(
+        _UploadEntry(id: id, meta: meta, state: _UploadState.uploading),
+      );
     });
 
     final result = await AssetRepository.instance.uploadImage(
       meta: meta,
-      assetType: _assetTypeForNextUpload(),
+      assetType: 'reference',
     );
 
     if (!mounted) return;
@@ -213,13 +255,6 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
           ),
       };
     });
-  }
-
-  String _assetTypeForNextUpload() {
-    if (_mode == CreateMode.editImage) {
-      return _uploads.isEmpty ? 'original' : 'mask';
-    }
-    return 'reference';
   }
 
   Future<void> _generate() async {
@@ -247,18 +282,9 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             imageSize: _imageSize,
             quality: _quality,
             resultCount: _resultCount,
+            promptBlocks: _promptBlocks,
           ),
         CreateMode.imageToImage => JobRepository.instance.createImageToImageJob(
-            inputAssetId: uploaded.first.result!.assetId,
-            prompt: prompt,
-            negativePrompt: negative,
-            aspectRatio: _aspectRatio,
-            imageSize: _imageSize,
-            quality: _quality,
-            resultCount: _resultCount,
-          ),
-        CreateMode.multiImageFusion =>
-          JobRepository.instance.createMultiImageFusionJob(
             inputAssetIds:
                 uploaded.map((entry) => entry.result!.assetId).toList(),
             prompt: prompt,
@@ -267,16 +293,9 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             imageSize: _imageSize,
             quality: _quality,
             resultCount: _resultCount,
+            promptBlocks: _promptBlocks,
           ),
-        CreateMode.editImage => JobRepository.instance.createEditImageJob(
-            inputAssetId: uploaded[0].result!.assetId,
-            maskAssetId: uploaded[1].result!.assetId,
-            prompt: prompt,
-            negativePrompt: negative,
-            imageSize: _imageSize,
-            quality: _quality,
-            resultCount: _resultCount,
-          ),
+        CreateMode.editImage => throw StateError('Use the image edit screen'),
       };
     }
 
@@ -285,185 +304,169 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
       MaterialPageRoute(builder: (_) => JobResultScreen(createJob: createJob)),
     );
     if (result?.status == JobStatus.succeeded) {
+      setState(() => _lastResult = result);
       ref.invalidate(dashboardSummaryProvider);
     }
   }
 
   String? _validate() {
-    if (_promptCtrl.text.trim().length < 3) return '请输入至少 3 个字符的创作描述';
-    final successCount =
-        _uploads.where((entry) => entry.state == _UploadState.success).length;
-    return switch (_mode) {
-      CreateMode.textToImage => null,
-      CreateMode.imageToImage => successCount >= 1 ? null : '请先上传 1 张参考图',
-      CreateMode.multiImageFusion => successCount >= 2 ? null : '请至少上传 2 张参考图',
-      CreateMode.editImage => successCount >= 2 ? null : '请依次上传原图和遮罩图',
-    };
+    if (_promptCtrl.text.trim().length < 3) return '请输入至少 3 个字符的创意描述';
+    if (_mode == CreateMode.imageToImage &&
+        !_uploads.any((entry) => entry.state == _UploadState.success)) {
+      return '请先上传至少 1 张参考图';
+    }
+    return null;
+  }
+
+  Future<void> _saveFirstResult() async {
+    final asset = _lastResult?.outputAssets
+        .where((item) => item.publicUrl?.trim().isNotEmpty == true)
+        .firstOrNull;
+    final url = asset?.publicUrl?.trim();
+    if (asset == null || url == null || url.isEmpty) {
+      _showError('暂无可下载图片');
+      return;
+    }
+    setState(() => _saving = true);
+    final result = await ImageSaveService.saveImageFromUrl(
+      url: url,
+      assetId: asset.assetId,
+      downloadPath: ApiConstants.assetDownload(asset.assetId),
+    );
+    if (!mounted) return;
+    setState(() => _saving = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   void _showError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: AppTheme.error,
+        backgroundColor: RedesignColors.danger,
         behavior: SnackBarBehavior.floating,
       ),
     );
   }
 }
 
-class _Header extends StatelessWidget {
+class _WorkspaceHeader extends StatelessWidget {
   final CreateMode mode;
-  const _Header({required this.mode});
+  final VoidCallback onClear;
+
+  const _WorkspaceHeader({required this.mode, required this.onClear});
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(24),
-        gradient: const LinearGradient(
-          colors: [Color(0xFFEEF2FF), Color(0xFFE0F2FE)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
+    return Row(
+      children: [
+        IconButton(
+          icon: const Icon(Icons.arrow_back_ios_new_rounded),
+          onPressed: () => context.go('/'),
         ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 54,
-            height: 54,
-            decoration: BoxDecoration(
-              color: AppTheme.primaryColor.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Icon(mode.icon, color: AppTheme.primaryColor, size: 26),
+        Expanded(
+          child: Column(
+            children: [
+              Text(
+                '创作工作区',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w900,
+                      color: RedesignColors.text,
+                    ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                mode.description,
+                style: const TextStyle(
+                  color: RedesignColors.muted,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('创作工作区',
-                    style: theme.textTheme.headlineSmall
-                        ?.copyWith(fontWeight: FontWeight.w800)),
-                const SizedBox(height: 4),
-                Text(mode.description, style: theme.textTheme.bodySmall),
-              ],
-            ),
-          ),
-        ],
-      ),
+        ),
+        TextButton(onPressed: onClear, child: const Text('清空')),
+      ],
     );
   }
 }
 
-class _ModeSelector extends StatelessWidget {
+class _ModeTabs extends StatelessWidget {
   final CreateMode selected;
   final ValueChanged<CreateMode> onChanged;
 
-  const _ModeSelector({required this.selected, required this.onChanged});
+  const _ModeTabs({required this.selected, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 96,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: CreateMode.values.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
-        itemBuilder: (context, index) {
-          final mode = CreateMode.values[index];
+    const modes = [
+      CreateMode.textToImage,
+      CreateMode.imageToImage,
+      CreateMode.editImage,
+    ];
+    return RGlassCard(
+      padding: const EdgeInsets.all(4),
+      borderRadius: BorderRadius.circular(16),
+      child: Row(
+        children: modes.map((mode) {
           final active = mode == selected;
-          return GestureDetector(
-            onTap: () => onChanged(mode),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              width: 118,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: active
-                    ? AppTheme.primaryColor
-                    : Theme.of(context).colorScheme.surface,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                    color: active
-                        ? AppTheme.primaryColor
-                        : Theme.of(context)
-                            .dividerColor
-                            .withValues(alpha: 0.2)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(mode.icon,
-                      color: active ? Colors.white : AppTheme.primaryColor,
-                      size: 22),
-                  const Spacer(),
-                  Text(
-                    mode.label,
-                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: active ? Colors.white : null,
-                          fontWeight: FontWeight.w800,
-                        ),
-                  ),
-                ],
+          return Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => onChanged(mode),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  color: active
+                      ? RedesignColors.primary.withValues(alpha: 0.08)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      mode.icon,
+                      color:
+                          active ? RedesignColors.primary : RedesignColors.text,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      mode.label,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: active
+                            ? RedesignColors.primary
+                            : RedesignColors.text,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           );
-        },
+        }).toList(),
       ),
     );
   }
 }
 
-class _PromptCard extends StatelessWidget {
-  final TextEditingController promptCtrl;
-  final TextEditingController negativePromptCtrl;
-
-  const _PromptCard(
-      {required this.promptCtrl, required this.negativePromptCtrl});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return _Panel(
-      title: '创作描述',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          TextField(
-            controller: promptCtrl,
-            minLines: 4,
-            maxLines: 6,
-            decoration: const InputDecoration(
-              hintText: '例如：未来感城市中的人物肖像，蓝紫霓虹光，电影级构图',
-            ),
-          ),
-          const SizedBox(height: 12),
-          Text('不想出现的内容', style: theme.textTheme.labelLarge),
-          const SizedBox(height: 8),
-          TextField(
-            controller: negativePromptCtrl,
-            minLines: 2,
-            maxLines: 3,
-            decoration: const InputDecoration(hintText: '可选：模糊、低质量、变形、文字水印'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ReferenceUploadCard extends StatelessWidget {
+class _ReferenceUploadPanel extends StatelessWidget {
   final CreateMode mode;
   final List<_UploadEntry> uploads;
   final bool isUploading;
   final VoidCallback onAdd;
   final ValueChanged<String> onRemove;
 
-  const _ReferenceUploadCard({
+  static const _maxImages = _CreateWorkspaceScreenState._maxReferenceImages;
+
+  const _ReferenceUploadPanel({
     required this.mode,
     required this.uploads,
     required this.isUploading,
@@ -471,61 +474,125 @@ class _ReferenceUploadCard extends StatelessWidget {
     required this.onRemove,
   });
 
-  int get minCount => switch (mode) {
-        CreateMode.imageToImage => 1,
-        CreateMode.multiImageFusion => 2,
-        CreateMode.editImage => 2,
-        CreateMode.textToImage => 0,
-      };
-
-  int get maxCount => mode == CreateMode.multiImageFusion ? 4 : 2;
-
   @override
   Widget build(BuildContext context) {
-    return _Panel(
-      title: mode == CreateMode.editImage ? '原图 / 遮罩图' : '参考图片',
-      trailing: Text('$minCount-$maxCount 张',
-          style: Theme.of(context).textTheme.labelSmall),
-      child: Column(
-        children: [
-          GridView.builder(
-            shrinkWrap: true,
+    final canAdd = uploads.length < _maxImages && !isUploading;
+    final tileCount =
+        uploads.length < _maxImages ? uploads.length + 1 : uploads.length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        RSectionTitle(
+          title: '上传参考图',
+          actionLabel: '${uploads.length}/$_maxImages',
+          onAction: null,
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 252,
+          child: GridView.builder(
             physics: const NeverScrollableScrollPhysics(),
+            itemCount: tileCount,
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 2,
-              crossAxisSpacing: 10,
-              mainAxisSpacing: 10,
-              childAspectRatio: 1.05,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 1.25,
             ),
-            itemCount: uploads.length + (uploads.length < maxCount ? 1 : 0),
             itemBuilder: (context, index) {
               if (index >= uploads.length) {
-                return _AddImageTile(isUploading: isUploading, onTap: onAdd);
+                return _AddImageTile(
+                  isUploading: isUploading,
+                  onTap: canAdd ? onAdd : () {},
+                );
               }
               final entry = uploads[index];
-              final label = mode == CreateMode.editImage
-                  ? (index == 0 ? '原图' : '遮罩图')
-                  : '参考 ${index + 1}';
-              return _UploadTile(
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap:
+                    entry.state == _UploadState.failed && canAdd ? onAdd : null,
+                child: _UploadTile(
                   entry: entry,
-                  label: label,
-                  onRemove: () => onRemove(entry.id));
+                  label: '参考图 ${index + 1}',
+                  onRemove: () => onRemove(entry.id),
+                ),
+              );
             },
           ),
-          if (mode == CreateMode.editImage) ...[
-            const SizedBox(height: 10),
-            Text(
-              '遮罩图需与原图尺寸一致；白色区域将作为编辑范围。',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
 
-class _SettingsCard extends StatelessWidget {
+class _PromptPanel extends StatelessWidget {
+  final Key helperKey;
+  final CreateMode mode;
+  final TextEditingController promptCtrl;
+  final TextEditingController negativePromptCtrl;
+  final ValueChanged<Map<String, dynamic>?> onPromptBlocksChanged;
+
+  const _PromptPanel({
+    required this.helperKey,
+    required this.mode,
+    required this.promptCtrl,
+    required this.negativePromptCtrl,
+    required this.onPromptBlocksChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        RSectionTitle(
+          title: mode == CreateMode.textToImage ? '描述你的创意' : '描述生成方向',
+        ),
+        const SizedBox(height: 10),
+        RGlassCard(
+          padding: const EdgeInsets.all(16),
+          borderRadius: BorderRadius.circular(18),
+          child: Column(
+            children: [
+              TextField(
+                controller: promptCtrl,
+                minLines: 3,
+                maxLines: 5,
+                maxLength: 1000,
+                decoration: const InputDecoration(
+                  border: InputBorder.none,
+                  counterText: '',
+                  hintText: '越详细效果越好，例如：清晨，阳光照射，科技风格，超清细节，宏大场景',
+                  hintStyle:
+                      TextStyle(color: RedesignColors.muted, height: 1.5),
+                ),
+              ),
+              const SizedBox(height: 12),
+              PromptHelperSection(
+                key: helperKey,
+                promptController: promptCtrl,
+                showImageToImageHelper: mode == CreateMode.imageToImage,
+                onPromptBlocksChanged: onPromptBlocksChanged,
+              ),
+              const Divider(height: 20),
+              TextField(
+                controller: negativePromptCtrl,
+                minLines: 1,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  border: InputBorder.none,
+                  hintText: '不想出现的内容，可选',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SettingsPanel extends StatelessWidget {
   final String aspectRatio;
   final String imageSize;
   final String quality;
@@ -537,7 +604,7 @@ class _SettingsCard extends StatelessWidget {
   final ValueChanged<String> onQualityChanged;
   final ValueChanged<int> onResultCountChanged;
 
-  const _SettingsCard({
+  const _SettingsPanel({
     required this.aspectRatio,
     required this.imageSize,
     required this.quality,
@@ -552,174 +619,227 @@ class _SettingsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _Panel(
-      title: '生成设置',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _ChipRow(
-              label: '画幅',
-              values: aspectRatios,
-              selected: aspectRatio,
-              onChanged: onAspectRatioChanged),
-          const SizedBox(height: 12),
-          _ChipRow(
-              label: '尺寸',
-              values: sizes,
-              selected: imageSize,
-              onChanged: onSizeChanged),
-          const SizedBox(height: 12),
-          _ChipRow(
-              label: '质量',
-              values: const ['standard', 'high'],
-              selected: quality,
-              onChanged: onQualityChanged),
-          const SizedBox(height: 12),
-          Text('数量：$resultCount 张',
-              style: Theme.of(context).textTheme.labelLarge),
-          Slider(
-            value: resultCount.toDouble(),
-            min: 1,
-            max: 4,
-            divisions: 3,
-            label: '$resultCount',
-            onChanged: (value) => onResultCountChanged(value.round()),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _GenerateButton extends StatelessWidget {
-  final CreateMode mode;
-  final bool isBusy;
-  final int creditsCost;
-  final VoidCallback onPressed;
-
-  const _GenerateButton(
-      {required this.mode,
-      required this.isBusy,
-      required this.creditsCost,
-      required this.onPressed});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 58,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(20),
-        gradient: const LinearGradient(
-            colors: [AppTheme.primaryColor, Color(0xFF8B5CF6)]),
-        boxShadow: [
-          BoxShadow(
-            color: AppTheme.primaryColor.withValues(alpha: 0.28),
-            blurRadius: 18,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: FilledButton.icon(
-        onPressed: isBusy ? null : onPressed,
-        style: FilledButton.styleFrom(
-          backgroundColor: Colors.transparent,
-          disabledBackgroundColor: Colors.transparent,
-          shadowColor: Colors.transparent,
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        ),
-        icon: isBusy
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                    strokeWidth: 2, color: Colors.white))
-            : Icon(mode.icon),
-        label: Text(isBusy ? '上传中...' : '立即生成 · 约 $creditsCost 积分'),
-      ),
-    );
-  }
-}
-
-class _Panel extends StatelessWidget {
-  final String title;
-  final Widget child;
-  final Widget? trailing;
-
-  const _Panel({required this.title, required this.child, this.trailing});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(
-            color: theme.colorScheme.outline.withValues(alpha: 0.08)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Text(title,
-                  style: theme.textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w800)),
-              const Spacer(),
-              if (trailing != null) trailing!,
-            ],
-          ),
-          const SizedBox(height: 14),
-          child,
-        ],
-      ),
-    );
-  }
-}
-
-class _ChipRow extends StatelessWidget {
-  final String label;
-  final List<String> values;
-  final String selected;
-  final ValueChanged<String> onChanged;
-
-  const _ChipRow(
-      {required this.label,
-      required this.values,
-      required this.selected,
-      required this.onChanged});
-
-  @override
-  Widget build(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: Theme.of(context).textTheme.labelLarge),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: values.map((value) {
-            final active = value == selected;
-            return ChoiceChip(
-              label: Text(value),
-              selected: active,
-              onSelected: (_) => onChanged(value),
-              selectedColor: AppTheme.primaryColor.withValues(alpha: 0.14),
-              labelStyle: TextStyle(
-                color: active
-                    ? AppTheme.primaryColor
-                    : Theme.of(context).colorScheme.onSurfaceVariant,
-                fontWeight: active ? FontWeight.w800 : FontWeight.w500,
+        const RSectionTitle(title: '参数设置'),
+        const SizedBox(height: 10),
+        RGlassCard(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          borderRadius: BorderRadius.circular(16),
+          child: Column(
+            children: [
+              RSettingRow(
+                icon: Icons.adjust_rounded,
+                label: '模型',
+                value: '通用模型 v3',
+                onTap: () => RToast.todo(context),
               ),
-              side: BorderSide(
-                  color: active
-                      ? AppTheme.primaryColor.withValues(alpha: 0.35)
-                      : Theme.of(context).dividerColor.withValues(alpha: 0.2)),
-            );
-          }).toList(),
+              const Divider(height: 1),
+              RSettingRow(
+                icon: Icons.aspect_ratio_rounded,
+                label: '画面比例',
+                value: aspectRatio,
+                onTap: () => _showPicker(
+                  context,
+                  title: '画面比例',
+                  values: aspectRatios,
+                  selected: aspectRatio,
+                  onSelected: onAspectRatioChanged,
+                ),
+              ),
+              const Divider(height: 1),
+              RSettingRow(
+                icon: Icons.photo_size_select_large_rounded,
+                label: '图像尺寸',
+                value: imageSize,
+                onTap: () => _showPicker(
+                  context,
+                  title: '图像尺寸',
+                  values: sizes,
+                  selected: imageSize,
+                  onSelected: onSizeChanged,
+                ),
+              ),
+              const Divider(height: 1),
+              RSettingRow(
+                icon: Icons.high_quality_rounded,
+                label: '图像质量',
+                value: quality == 'high' ? '高' : '标准',
+                onTap: () => _showPicker(
+                  context,
+                  title: '图像质量',
+                  values: const ['standard', 'high'],
+                  selected: quality,
+                  labelBuilder: (value) => value == 'high' ? '高' : '标准',
+                  onSelected: onQualityChanged,
+                ),
+              ),
+              const Divider(height: 1),
+              RSettingRow(
+                icon: Icons.filter_2_rounded,
+                label: '生成数量',
+                value: '$resultCount 张',
+                onTap: () => _showPicker(
+                  context,
+                  title: '生成数量',
+                  values: const ['1', '2', '3', '4'],
+                  selected: '$resultCount',
+                  labelBuilder: (value) => '$value 张',
+                  onSelected: (value) => onResultCountChanged(int.parse(value)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _showPicker(
+    BuildContext context, {
+    required String title,
+    required List<String> values,
+    required String selected,
+    required ValueChanged<String> onSelected,
+    String Function(String value)? labelBuilder,
+  }) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+                child: Text(
+                  title,
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w900),
+                ),
+              ),
+              ...values.map(
+                (value) {
+                  final isSelected = value == selected;
+                  return ListTile(
+                    title: Text(labelBuilder?.call(value) ?? value),
+                    trailing: isSelected
+                        ? const Icon(
+                            Icons.check_circle_rounded,
+                            color: RedesignColors.primary,
+                          )
+                        : null,
+                    selected: isSelected,
+                    onTap: () {
+                      onSelected(value);
+                      Navigator.of(sheetContext).pop();
+                    },
+                  );
+                },
+              ),
+              const SizedBox(height: 12),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ResultPreviewPanel extends StatelessWidget {
+  final JobModel? job;
+  final bool saving;
+  final VoidCallback onRegenerate;
+  final VoidCallback onDownload;
+
+  const _ResultPreviewPanel({
+    required this.job,
+    required this.saving,
+    required this.onRegenerate,
+    required this.onDownload,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final asset = job?.outputAssets
+        .where((item) => item.publicUrl?.trim().isNotEmpty == true)
+        .firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const RSectionTitle(title: '生成结果'),
+        const SizedBox(height: 10),
+        RGlassCard(
+          padding: EdgeInsets.zero,
+          borderRadius: BorderRadius.circular(18),
+          child: Column(
+            children: [
+              AspectRatio(
+                aspectRatio: 16 / 9,
+                child: asset?.publicUrl == null
+                    ? const Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.auto_awesome_rounded,
+                                color: RedesignColors.primary, size: 34),
+                            SizedBox(height: 10),
+                            Text(
+                              '生成完成后将在这里展示结果图',
+                              style: TextStyle(
+                                color: RedesignColors.muted,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : ClipRRect(
+                        borderRadius: const BorderRadius.vertical(
+                          top: Radius.circular(18),
+                        ),
+                        child: AppNetworkImage(
+                          asset!.publicUrl!,
+                          fit: BoxFit.cover,
+                          width: double.infinity,
+                        ),
+                      ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: onRegenerate,
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('重新生成'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: asset == null || saving ? null : onDownload,
+                        icon: saving
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.download_rounded),
+                        label: const Text('下载图片'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -734,28 +854,39 @@ class _AddImageTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return InkWell(
-      onTap: isUploading ? null : onTap,
       borderRadius: BorderRadius.circular(18),
-      child: Ink(
+      onTap: isUploading ? null : onTap,
+      child: DecoratedBox(
         decoration: BoxDecoration(
-          color:
-              theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
+          color: Colors.white,
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
-              color: theme.colorScheme.outline.withValues(alpha: 0.18)),
+            color: RedesignColors.muted.withValues(alpha: 0.28),
+            style: BorderStyle.solid,
+          ),
         ),
         child: Center(
           child: isUploading
               ? const CircularProgressIndicator(strokeWidth: 2)
-              : Column(
+              : const Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.add_photo_alternate_outlined,
-                        color: AppTheme.primaryColor, size: 28),
-                    const SizedBox(height: 8),
-                    Text('上传图片', style: theme.textTheme.labelLarge),
+                    Icon(Icons.add_rounded,
+                        color: RedesignColors.text, size: 36),
+                    SizedBox(height: 10),
+                    Text(
+                      '添加图片',
+                      style: TextStyle(
+                        color: RedesignColors.text,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                    SizedBox(height: 3),
+                    Text(
+                      '上传用户参考图',
+                      style: TextStyle(color: RedesignColors.muted),
+                    ),
                   ],
                 ),
         ),
@@ -769,68 +900,96 @@ class _UploadTile extends StatelessWidget {
   final String label;
   final VoidCallback onRemove;
 
-  const _UploadTile(
-      {required this.entry, required this.label, required this.onRemove});
+  const _UploadTile({
+    required this.entry,
+    required this.label,
+    required this.onRemove,
+  });
 
   @override
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(18),
-          child: Image.memory(
-            entry.meta.bytes!,
-            fit: BoxFit.cover,
-            width: double.infinity,
-            height: double.infinity,
-          ),
-        ),
         Positioned.fill(
           child: DecoratedBox(
             decoration: BoxDecoration(
+              color: Colors.white,
               borderRadius: BorderRadius.circular(18),
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.black.withValues(alpha: 0.05),
-                  Colors.black.withValues(alpha: 0.58)
-                ],
+              border: Border.all(color: RedesignColors.border),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.memory(
+                  entry.meta.bytes!,
+                  width: double.infinity,
+                  height: double.infinity,
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.medium,
+                ),
               ),
             ),
           ),
         ),
         Positioned(
-            left: 10,
-            bottom: 10,
-            child: Text(label,
-                style: const TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w800))),
-        Positioned(
-          right: 8,
-          top: 8,
-          child: GestureDetector(
-            onTap: onRemove,
-            child: Container(
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.55),
-                  shape: BoxShape.circle),
-              child: const Icon(Icons.close, color: Colors.white, size: 16),
+          left: 12,
+          top: 12,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.92),
+              borderRadius: BorderRadius.circular(999),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF53618F).withValues(alpha: 0.12),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
+                ),
+              ],
             ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Text(
+                entry.state == _UploadState.failed ? '上传失败，点击重试' : label,
+                style: TextStyle(
+                  color: entry.state == _UploadState.failed
+                      ? RedesignColors.danger
+                      : RedesignColors.text,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          right: 10,
+          top: 10,
+          child: IconButton.filled(
+            style: IconButton.styleFrom(
+              backgroundColor: Colors.black.withValues(alpha: 0.55),
+            ),
+            onPressed: onRemove,
+            icon: const Icon(Icons.close_rounded, color: Colors.white),
           ),
         ),
         if (entry.state != _UploadState.success)
           Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
+            child: IgnorePointer(
+              child: Container(
+                decoration: BoxDecoration(
                   color: Colors.black.withValues(alpha: 0.35),
-                  borderRadius: BorderRadius.circular(18)),
-              child: Center(
-                child: entry.state == _UploadState.uploading
-                    ? const CircularProgressIndicator(
-                        color: Colors.white, strokeWidth: 2)
-                    : const Icon(Icons.error_outline, color: Colors.white),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Center(
+                  child: entry.state == _UploadState.uploading
+                      ? const CircularProgressIndicator(
+                          color: Colors.white,
+                          strokeWidth: 2,
+                        )
+                      : const Icon(Icons.error_outline_rounded,
+                          color: Colors.white),
+                ),
               ),
             ),
           ),

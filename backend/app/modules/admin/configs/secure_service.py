@@ -61,6 +61,7 @@ IMAGE_MODEL_DEFAULTS = {
 ZPAY_DEFAULTS = {
     "enabled": False,
     "gateway_url": "https://zpayz.cn",
+    "site_name": "SuiXin Image",
     "pid": "",
     "key_configured": False,
     "key_masked": "",
@@ -106,6 +107,7 @@ def _default_zpay_internal() -> ZpayInternalConfig:
     return ZpayInternalConfig(
         enabled=False,
         gateway_url="https://zpayz.cn",
+        site_name="SuiXin Image",
         pid="",
         key="",
         sign_type="MD5",
@@ -257,6 +259,7 @@ class AdminSecureConfigService:
         return ZpayInternalConfig(
             enabled=bool(value.get("enabled", False)),
             gateway_url=str(value.get("gateway_url", "https://zpayz.cn")),
+            site_name=str(value.get("site_name", "SuiXin Image")),
             pid=str(value.get("pid", "")),
             key=self._decrypt_or_empty(str(value.get("key_ciphertext", ""))),
             sign_type=str(value.get("sign_type", "MD5")),
@@ -367,6 +370,7 @@ class AdminSecureConfigService:
         return {
             "enabled": data.enabled,
             "gateway_url": data.gateway_url.rstrip("/"),
+            "site_name": data.site_name.strip() or "SuiXin Image",
             "pid": data.pid,
             "key_ciphertext": key_ciphertext,
             "sign_type": data.sign_type.upper(),
@@ -425,6 +429,7 @@ class AdminSecureConfigService:
         return ZpaySecureConfigResponse(
             enabled=bool(value.get("enabled", False)),
             gateway_url=str(value.get("gateway_url", "https://zpayz.cn")),
+            site_name=str(value.get("site_name", "SuiXin Image")),
             pid=str(value.get("pid", "")),
             key_configured=bool(key_ciphertext),
             key_masked=self._masked_api_key(key_ciphertext),

@@ -22,7 +22,8 @@ class AuthInterceptor extends Interceptor {
   }
 
   @override
-  Future<void> onError(DioException err, ErrorInterceptorHandler handler) async {
+  Future<void> onError(
+      DioException err, ErrorInterceptorHandler handler) async {
     final response = err.response;
     final request = err.requestOptions;
     final shouldTryRefresh = response?.statusCode == 401 &&
@@ -65,7 +66,8 @@ class AuthInterceptor extends Interceptor {
         },
       );
 
-      final retryResponse = await Dio(_baseOptionsFrom(request)).request<dynamic>(
+      final retryResponse =
+          await Dio(_baseOptionsFrom(request)).request<dynamic>(
         request.path,
         data: request.data,
         queryParameters: request.queryParameters,
@@ -91,7 +93,10 @@ class AuthInterceptor extends Interceptor {
     final response = await dio.post<dynamic>(
       ApiConstants.authRefresh,
       data: {'refresh_token': refreshToken},
-      options: Options(extra: {'skipAuth': true}),
+      options: Options(
+        responseType: ResponseType.json,
+        extra: {'skipAuth': true},
+      ),
     );
     final body = response.data;
     if (body is! Map || body['success'] != true || body['data'] is! Map) {

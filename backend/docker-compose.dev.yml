@@ -10,6 +10,11 @@
 
 services:
 
+  admin:
+    depends_on:
+      api:
+        condition: service_started
+
   admin-dev:
     profiles: ["admin-dev"]
     image: node:22-alpine

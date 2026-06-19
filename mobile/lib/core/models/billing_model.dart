@@ -40,12 +40,22 @@ class CreditProduct extends Equatable {
           json['priceLabel']?.toString() ??
           _formatPrice(json['price_cents'], json['currency']),
       isPopular: json['is_popular'] == true || json['isPopular'] == true,
-      isAvailable: json['is_available'] != false && json['isAvailable'] != false,
+      isAvailable:
+          json['is_available'] != false && json['isAvailable'] != false,
     );
   }
 
   @override
-  List<Object?> get props => [id, name, description, credits, price, priceLabel, isPopular, isAvailable];
+  List<Object?> get props => [
+        id,
+        name,
+        description,
+        credits,
+        price,
+        priceLabel,
+        isPopular,
+        isAvailable
+      ];
 }
 
 /// A subscription plan.
@@ -86,14 +96,28 @@ class SubscriptionPlan extends Equatable {
           json['monthlyCredits'] as int? ??
           json['monthly_quota'] as int? ??
           0,
-      features: (json['features'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
+      features: (json['features'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          [],
       isPopular: json['is_popular'] == true || json['isPopular'] == true,
-      isAvailable: json['is_available'] != false && json['isAvailable'] != false,
+      isAvailable:
+          json['is_available'] != false && json['isAvailable'] != false,
     );
   }
 
   @override
-  List<Object?> get props => [id, name, description, monthlyPrice, priceLabel, monthlyCredits, features, isPopular, isAvailable];
+  List<Object?> get props => [
+        id,
+        name,
+        description,
+        monthlyPrice,
+        priceLabel,
+        monthlyCredits,
+        features,
+        isPopular,
+        isAvailable
+      ];
 }
 
 /// A credit transaction record.
@@ -118,10 +142,12 @@ class CreditTransaction extends Equatable {
     return CreditTransaction(
       id: json['id']?.toString() ?? '',
       delta: json['delta'] as int? ?? 0,
-      balanceAfter: json['balance_after'] as int? ?? json['balanceAfter'] as int? ?? 0,
+      balanceAfter:
+          json['balance_after'] as int? ?? json['balanceAfter'] as int? ?? 0,
       description: json['description']?.toString(),
       type: json['type']?.toString() ?? '',
-      createdAt: DateTime.tryParse(json['created_at']?.toString() ?? '') ?? DateTime.now(),
+      createdAt: DateTime.tryParse(json['created_at']?.toString() ?? '') ??
+          DateTime.now(),
     );
   }
 
@@ -129,18 +155,23 @@ class CreditTransaction extends Equatable {
   bool get isDebit => delta < 0;
 
   @override
-  List<Object?> get props => [id, delta, balanceAfter, description, type, createdAt];
+  List<Object?> get props =>
+      [id, delta, balanceAfter, description, type, createdAt];
 }
 
 class ZpayOrder extends Equatable {
   final String orderId;
   final String outTradeNo;
   final String payUrl;
+  final String paymentMode;
+  final String? qrCodeUrl;
 
   const ZpayOrder({
     required this.orderId,
     required this.outTradeNo,
     required this.payUrl,
+    this.paymentMode = 'page',
+    this.qrCodeUrl,
   });
 
   factory ZpayOrder.fromJson(Map<String, dynamic> json) {
@@ -148,11 +179,14 @@ class ZpayOrder extends Equatable {
       orderId: json['order_id']?.toString() ?? '',
       outTradeNo: json['out_trade_no']?.toString() ?? '',
       payUrl: json['pay_url']?.toString() ?? '',
+      paymentMode: json['payment_mode']?.toString() ?? 'page',
+      qrCodeUrl: json['qr_code_url']?.toString(),
     );
   }
 
   @override
-  List<Object?> get props => [orderId, outTradeNo, payUrl];
+  List<Object?> get props =>
+      [orderId, outTradeNo, payUrl, paymentMode, qrCodeUrl];
 }
 
 class BillingOrderStatus extends Equatable {
@@ -196,14 +230,14 @@ class BillingOrderStatus extends Equatable {
 
   @override
   List<Object?> get props => [
-    orderId,
-    outTradeNo,
-    provider,
-    productId,
-    status,
-    amountCents,
-    currency,
-    paidAt,
-    createdAt,
-  ];
+        orderId,
+        outTradeNo,
+        provider,
+        productId,
+        status,
+        amountCents,
+        currency,
+        paidAt,
+        createdAt,
+      ];
 }

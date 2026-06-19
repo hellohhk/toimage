@@ -5,8 +5,7 @@ import '../models/job_model.dart';
 
 /// Repository for job CRUD and creation.
 ///
-/// Supports text-to-image, image-to-image, multi-image-fusion, and edit-image
-/// job types.
+/// Supports text-to-image, image-to-image, and edit-image job types.
 class JobRepository {
   JobRepository._();
 
@@ -23,6 +22,7 @@ class JobRepository {
     String imageSize = '1024x1024',
     String quality = 'high',
     int resultCount = 1,
+    Map<String, dynamic>? promptBlocks,
   }) async {
     return ApiClient.instance.post<JobModel>(
       ApiConstants.textToImage,
@@ -34,6 +34,7 @@ class JobRepository {
         'image_size': imageSize,
         'quality': quality,
         'result_count': resultCount,
+        if (promptBlocks != null) 'prompt_blocks': promptBlocks,
       },
       fromJson: (data) => JobModel.fromJson(data as Map<String, dynamic>),
     );
@@ -41,7 +42,8 @@ class JobRepository {
 
   /// Creates an image-to-image generation job.
   Future<ApiResult<JobModel>> createImageToImageJob({
-    required String inputAssetId,
+    String? inputAssetId,
+    List<String>? inputAssetIds,
     required String prompt,
     String? negativePrompt,
     String? style,
@@ -50,11 +52,14 @@ class JobRepository {
     String imageSize = '1024x1024',
     String quality = 'high',
     int resultCount = 1,
+    Map<String, dynamic>? promptBlocks,
   }) async {
+    final referenceIds = inputAssetIds ??
+        (inputAssetId == null ? const <String>[] : <String>[inputAssetId]);
     return ApiClient.instance.post<JobModel>(
       ApiConstants.imageToImage,
       data: {
-        'reference_asset_id': inputAssetId,
+        'reference_asset_ids': referenceIds,
         'prompt': prompt,
         if (negativePrompt != null) 'negative_prompt': negativePrompt,
         if (style != null) 'style_preset': style,
@@ -63,33 +68,7 @@ class JobRepository {
         'image_size': imageSize,
         'quality': quality,
         'result_count': resultCount,
-      },
-      fromJson: (data) => JobModel.fromJson(data as Map<String, dynamic>),
-    );
-  }
-
-  /// Creates a multi-image fusion job.
-  Future<ApiResult<JobModel>> createMultiImageFusionJob({
-    required List<String> inputAssetIds,
-    required String prompt,
-    String? negativePrompt,
-    String? style,
-    String aspectRatio = '1:1',
-    String imageSize = '1024x1024',
-    String quality = 'high',
-    int resultCount = 1,
-  }) async {
-    return ApiClient.instance.post<JobModel>(
-      ApiConstants.multiImageFusion,
-      data: {
-        'reference_asset_ids': inputAssetIds,
-        'prompt': prompt,
-        if (negativePrompt != null) 'negative_prompt': negativePrompt,
-        if (style != null) 'style_preset': style,
-        'aspect_ratio': aspectRatio,
-        'image_size': imageSize,
-        'quality': quality,
-        'result_count': resultCount,
+        if (promptBlocks != null) 'prompt_blocks': promptBlocks,
       },
       fromJson: (data) => JobModel.fromJson(data as Map<String, dynamic>),
     );
@@ -138,8 +117,8 @@ class JobRepository {
     int? offset,
   }) async {
     final queryParams = <String, dynamic>{};
-    if (type != null) queryParams['type'] = type;
-    if (status != null) queryParams['status'] = status;
+    if (type != null) queryParams['type_filter'] = type;
+    if (status != null) queryParams['status_filter'] = status;
     if (limit != null) queryParams['limit'] = limit;
     if (offset != null) queryParams['offset'] = offset;
 

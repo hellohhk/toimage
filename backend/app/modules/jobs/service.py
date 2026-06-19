@@ -27,7 +27,6 @@ from app.modules.jobs.image_validation import (
 from app.modules.jobs.schemas import (
     TextToImageRequest,
     ImageToImageRequest,
-    MultiImageFusionRequest,
     EditImageRequest,
 )
 from app.modules.billing.service import BillingService, calculate_job_cost
@@ -43,7 +42,6 @@ class JobService:
         "text_to_image",
         "image_to_image",
         "edit_image",
-        "multi_image_fusion",
     })
 
     def __init__(self, session: AsyncSession) -> None:
@@ -105,23 +103,20 @@ class JobService:
         from app.workers.image_tasks import (
             text_to_image_task,
             image_to_image_task,
-            multi_image_fusion_task,
             edit_image_task,
         )
 
         task_map = {
             "text_to_image": text_to_image_task,
             "image_to_image": image_to_image_task,
-            "multi_image_fusion": multi_image_fusion_task,
             "edit_image": edit_image_task,
         }
         task = task_map[task_name]
         job_id = payload.pop("job_id")
         if task_name == "image_to_image":
-            reference_asset_id = payload.pop("reference_asset_id")
-            celery_result = task.delay(job_id, reference_asset_id, **payload)
-        elif task_name == "multi_image_fusion":
-            reference_asset_ids = payload.pop("reference_asset_ids")
+            reference_asset_ids = payload.pop("reference_asset_ids", None)
+            if reference_asset_ids is None:
+                reference_asset_ids = [payload.pop("reference_asset_id")]
             celery_result = task.delay(job_id, reference_asset_ids, **payload)
         elif task_name == "edit_image":
             original_asset_id = payload.pop("original_asset_id")
@@ -214,6 +209,17 @@ class JobService:
         )
         return job, billed
 
+    def _merge_prompt_blocks_metadata(
+        self,
+        metadata: dict | None,
+        prompt_blocks: dict | None,
+    ) -> dict | None:
+        if not prompt_blocks:
+            return metadata
+        merged = dict(metadata or {})
+        merged["prompt_blocks"] = prompt_blocks
+        return merged
+
     # ── Text-to-image ──────────────────────────────────────────────────────
 
     async def create_text_to_image(
@@ -237,7 +243,10 @@ class JobService:
                 "aspect_ratio": request.aspect_ratio,
                 "image_size": request.image_size,
                 "output_format": request.output_format,
-                "metadata": {"style_preset": request.style_preset} if request.style_preset else None,
+                "metadata": self._merge_prompt_blocks_metadata(
+                    {"style_preset": request.style_preset} if request.style_preset else None,
+                    request.prompt_blocks,
+                ),
             },
         )
 
@@ -273,8 +282,9 @@ class JobService:
         request: ImageToImageRequest,
     ) -> tuple[Job, str]:
         """Create an image-to-image job after validating reference asset ownership."""
+        reference_asset_ids = list(request.reference_asset_ids or [request.reference_asset_id])
         await self._validate_assets_owned(
-            user_id, [request.reference_asset_id], "reference_asset",
+            user_id, reference_asset_ids, "reference_asset",
         )
 
         job, was_billed = await self._create_job_with_billing(
@@ -288,22 +298,28 @@ class JobService:
                 "aspect_ratio": request.aspect_ratio,
                 "image_size": request.image_size,
                 "output_format": request.output_format,
-                "metadata": {"reference_strength": request.reference_strength},
+                "metadata": self._merge_prompt_blocks_metadata(
+                    {
+                        "reference_strength": request.reference_strength,
+                        "reference_asset_ids": [str(asset_id) for asset_id in reference_asset_ids],
+                    },
+                    request.prompt_blocks,
+                ),
             },
         )
 
-        # Attach reference asset to real job
-        await self._job_repo.attach_asset_to_job(
-            job_id=job.id,
-            asset_id=request.reference_asset_id,
-            role="reference",
-            sort_order=0,
-        )
+        for index, asset_id in enumerate(reference_asset_ids):
+            await self._job_repo.attach_asset_to_job(
+                job_id=job.id,
+                asset_id=asset_id,
+                role="reference",
+                sort_order=index,
+            )
 
         payload = {
             "job_id": str(job.id),
             "user_id": str(user_id),
-            "reference_asset_id": str(request.reference_asset_id),
+            "reference_asset_ids": [str(asset_id) for asset_id in reference_asset_ids],
             "prompt": request.prompt,
             "negative_prompt": request.negative_prompt,
             "aspect_ratio": request.aspect_ratio,
@@ -321,65 +337,10 @@ class JobService:
         await self._job_repo.log_event(
             job.id, "job_dispatched",
             message=f"Celery task {task_id} enqueued",
-            payload={"celery_task_id": task_id, "reference_asset_id": str(request.reference_asset_id)},
-        )
-        return job, task_id
-
-    # ── Multi-image-fusion ────────────────────────────────────────────────
-
-    async def create_multi_image_fusion(
-        self,
-        user_id: uuid.UUID,
-        request: MultiImageFusionRequest,
-    ) -> tuple[Job, str]:
-        """Create a multi-image-fusion job after validating all reference assets."""
-        await self._validate_assets_owned(
-            user_id, request.reference_asset_ids, "reference_asset",
-        )
-
-        job, was_billed = await self._create_job_with_billing(
-            user_id=user_id,
-            job_type="multi_image_fusion",
-            prompt=request.prompt,
-            result_count=request.result_count,
-            quality=request.quality,
-            extra_job_kwargs={
-                "negative_prompt": request.negative_prompt,
-                "aspect_ratio": request.aspect_ratio,
-                "image_size": request.image_size,
-                "output_format": request.output_format,
+            payload={
+                "celery_task_id": task_id,
+                "reference_asset_ids": [str(asset_id) for asset_id in reference_asset_ids],
             },
-        )
-
-        for i, aid in enumerate(request.reference_asset_ids):
-            await self._job_repo.attach_asset_to_job(
-                job_id=job.id,
-                asset_id=aid,
-                role="input",
-                sort_order=i,
-            )
-
-        payload = {
-            "job_id": str(job.id),
-            "user_id": str(user_id),
-            "reference_asset_ids": [str(aid) for aid in request.reference_asset_ids],
-            "prompt": request.prompt,
-            "negative_prompt": request.negative_prompt,
-            "aspect_ratio": request.aspect_ratio,
-            "image_size": request.image_size,
-            "quality": request.quality,
-            "output_format": request.output_format,
-            "result_count": request.result_count,
-        }
-        task_id = self._dispatch_task(job, "multi_image_fusion", payload)
-
-        await self._job_repo.update_status(
-            job_id=job.id, user_id=user_id, status="queued",
-        )
-        await self._job_repo.log_event(
-            job.id, "job_dispatched",
-            message=f"Celery task {task_id} enqueued",
-            payload={"celery_task_id": task_id, "reference_count": len(request.reference_asset_ids)},
         )
         return job, task_id
 

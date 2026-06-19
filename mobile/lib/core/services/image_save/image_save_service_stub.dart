@@ -11,6 +11,7 @@ Future<ImageSaveResult> saveImageFromUrl({
   required String url,
   String? assetId,
   int? index,
+  String? downloadPath,
 }) async {
   return const ImageSaveResult.failure(
     'Saving images is not supported on this platform.',

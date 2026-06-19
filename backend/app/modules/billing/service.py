@@ -20,7 +20,6 @@ _BASE_COSTS: dict[str, int] = {
     "text_to_image": 1,
     "image_to_image": 1,
     "edit_image": 1,
-    "multi_image_fusion": 2,
 }
 
 
@@ -32,7 +31,6 @@ def calculate_job_cost(
     """Return the number of credits required for a job.
 
     Base cost is per image. high quality doubles the cost.
-    multi_image_fusion already carries a 2-credit base rate.
     """
     if job_type not in _BASE_COSTS:
         raise ValueError(f"Unknown job type: {job_type!r}")

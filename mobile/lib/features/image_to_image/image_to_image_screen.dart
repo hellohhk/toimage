@@ -7,6 +7,7 @@ import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
 import '../../core/repositories/summary_repository.dart';
 import '../../shared/widgets/image_picker_widget.dart' show ImagePickerCard;
+import '../../shared/widgets/prompt_helper_section.dart';
 import '../job/job_result_screen.dart';
 
 class ImageToImageScreen extends ConsumerStatefulWidget {
@@ -24,6 +25,7 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   UploadResult? _uploadResult;
   bool _isUploading = false;
   String? _uploadError;
+  Map<String, dynamic>? _promptBlocks;
 
   double _strength = 0.7;
   String _aspectRatio = '1:1';
@@ -117,13 +119,14 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
 
     Future<ApiResult<JobModel>> createJob() {
       return JobRepository.instance.createImageToImageJob(
-        inputAssetId: _uploadResult!.assetId,
+        inputAssetIds: [_uploadResult!.assetId],
         prompt: _promptCtrl.text.trim(),
         negativePrompt: _negPromptCtrl.text.trim().isEmpty
             ? null
             : _negPromptCtrl.text.trim(),
         strength: _strength,
         resultCount: _numImages,
+        promptBlocks: _promptBlocks,
       );
     }
 
@@ -222,6 +225,13 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
                 alignLabelWithHint: true,
               ),
               textCapitalization: TextCapitalization.sentences,
+            ),
+            const SizedBox(height: 12),
+            PromptHelperSection(
+              promptController: _promptCtrl,
+              showImageToImageHelper: true,
+              onPromptBlocksChanged: (value) =>
+                  setState(() => _promptBlocks = value),
             ),
             const SizedBox(height: 12),
 

@@ -49,7 +49,7 @@ type JobAction = 'retry' | 'cancel' | 'refund';
 const jobTypeOptions = [
   { label: '文生图', value: 'text_to_image' },
   { label: '图生图', value: 'image_to_image' },
-  { label: '多图融合', value: 'multi_image_fusion' },
+  { label: 'Multi-image fusion (legacy, disabled)', value: 'multi_image_fusion' },
   { label: '局部编辑', value: 'edit_image' },
 ];
 
@@ -242,11 +242,13 @@ export default function JobsPage() {
           <Button type="link" size="small" onClick={() => openDetail(record)}>
             查看详情
           </Button>
-          <Permission permission="jobs:retry">
-            <Button type="link" size="small" loading={actionSubmitting} onClick={() => submitAction(record, 'retry')}>
-              重试
-            </Button>
-          </Permission>
+          {record.type !== 'multi_image_fusion' && (
+            <Permission permission="jobs:retry">
+              <Button type="link" size="small" loading={actionSubmitting} onClick={() => submitAction(record, 'retry')}>
+                重试
+              </Button>
+            </Permission>
+          )}
           <Permission permission="jobs:cancel">
             <Button danger type="link" size="small" loading={actionSubmitting} onClick={() => submitAction(record, 'cancel')}>
               取消

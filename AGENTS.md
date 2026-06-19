@@ -71,118 +71,31 @@ If dependency installation is approved, use:
 D:\conda\envs\image-agent-backend\python.exe -m pip install <package>
 ```
 
-## Global Rules
-
-1. Do not recreate the project.
-2. Do not rewrite the whole architecture.
-3. Do not delete existing business data.
-4. Do not upgrade major dependencies unless explicitly required and explained.
-5. Do not install dependencies without asking the user first.
-6. Do not put secrets in Flutter or Admin frontend.
-7. Do not log or expose:
-
-   * SMTP password
-   * image_model.api_key
-   * CONFIG_ENCRYPTION_KEY
-   * OpenAI-compatible API key
-   * R2 secret
-   * payment secrets
-   * JWT secrets
-8. Admin APIs must require admin JWT and permissions.
-9. User APIs must require user JWT where needed.
-10. User JWT and admin JWT must not be interchangeable.
-11. Sensitive values stored in `app_configs` must be encrypted and returned to Admin only as masked values.
-12. Do not write sensitive plaintext into `admin_audit_logs`.
-13. Do not weaken existing generic Admin config security.
-14. Do not expose SMTP or image model configuration to Flutter.
-15. After each checkpoint, summarize:
-
-* files changed
-* APIs changed
-* commands run
-* tests passed or failed
-* remaining TODOs
-
-## Known Backend Auth Files
-
-Current user Auth files are expected around:
-
-* `backend/app/modules/auth/router.py`
-* `backend/app/modules/auth/service.py`
-* `backend/app/modules/auth/security.py`
-* `backend/app/modules/auth/dependencies.py`
-* `backend/app/modules/auth/schemas.py`
-* `backend/app/modules/auth/sms.py`
-* `backend/app/modules/users/models.py`
-* `backend/app/modules/users/schemas.py`
-* `backend/app/core/security.py`
-* `backend/app/core/config.py`
-
-Current Admin Auth / permission files are expected around:
-
-* `backend/app/modules/admin/auth/router.py`
-* `backend/app/modules/admin/auth/service.py`
-* `backend/app/modules/admin/auth/schemas.py`
-* `backend/app/modules/admin/dependencies.py`
-* `backend/app/modules/admin/models.py`
-* `backend/app/modules/admin/security.py`
-* `backend/app/modules/admin/constants.py`
-* `backend/scripts/seed_admin.py`
-
-Current Admin config and audit files are expected around:
-
-* `backend/app/modules/admin/configs/router.py`
-* `backend/app/modules/admin/configs/service.py`
-* `backend/app/modules/admin/audit/service.py`
-* `backend/app/modules/admin/security.py`
-* `admin/src/pages/configs/ConfigsPage.tsx`
-* `admin/src/services/configs.ts`
-* `admin/src/pages/audit-logs/AuditLogsPage.tsx`
-
-Current image model files are expected around:
-
-* `backend/app/modules/ai/openai_client.py`
-* `backend/app/core/config.py`
-* `backend/app/workers/image_tasks.py`
-
-Current Flutter Auth files are expected around:
-
-* `mobile/lib/features/auth/login_screen.dart`
-* `mobile/lib/core/auth/auth_controller.dart`
-* `mobile/lib/core/repositories/auth_repository.dart`
-* `mobile/lib/core/api/auth_api_client.dart`
-* `mobile/lib/core/models/auth_model.dart`
-* `mobile/lib/core/models/user_model.dart`
-* `mobile/lib/core/constants/api_constants.dart`
-
 ## Current Goal Scope
 
-The previous development goals have been completed:
+The previous development goals have been completed or are no longer the active Codex goal:
 
 1. Email verification-code Auth, SMTP Admin config, and image model Admin config.
 2. Brush-mask local image editing.
+3. Zpay payment integration.
 
 The current development goal is now:
 
-## Zpay Payment Integration
+## Prompt Builder for Text-to-Image and Image-to-Image
 
-Implement Zpay 易支付 as a configurable payment provider.
+Implement optional prompt block writing support for text-to-image and image-to-image modules.
 
 User flow:
 
-1. User selects a credits or subscription product in Flutter.
-2. Flutter calls backend to create a Zpay order.
-3. Backend creates a local pending payment order.
-4. Backend signs the Zpay request.
-5. Backend returns `pay_url`.
-6. Flutter opens `pay_url` in browser or WebView.
-7. Zpay calls backend `notify_url`.
-8. Backend verifies signature, amount, order, and trade status.
-9. Backend marks the order as paid.
-10. Backend grants credits or subscription exactly once.
-11. Flutter polls order status and refreshes user entitlements.
+1. User can manually write a complete prompt in the main prompt textarea.
+2. User can optionally open the prompt helper section.
+3. User can fill any subset of prompt block fields.
+4. User can generate a complete prompt from non-empty blocks.
+5. User can append generated block prompt to the current prompt.
+6. User can clear helper fields without clearing the main prompt.
+7. The final prompt string is submitted to the existing image generation APIs.
 
-Do not restart previous Auth, SMTP, image model config, or brush-mask image editing goals unless a regression blocks this payment feature.
+Do not restart previous Auth, SMTP, image model config, brush-mask image editing, or Zpay payment goals unless a regression blocks this prompt builder feature.
 
 
 
@@ -776,3 +689,224 @@ Requirements:
 7. Credits/subscription must be granted exactly once.
 8. Normal user token must not access Admin Zpay config APIs.
 9. Admin token must not be accepted as user token for creating orders.
+
+
+## Prompt Builder Target
+
+### Core Principle
+
+The main prompt textarea is always the primary input.
+
+Prompt helper fields are optional helper inputs.
+
+Do not make any helper field required.
+
+Do not remove or weaken existing manual prompt input behavior.
+
+Do not automatically overwrite the main prompt after the user manually edits it.
+
+Only update the main prompt when the user explicitly taps:
+
+1. Generate prompt
+2. Append to prompt
+
+### UI Target
+
+Add a collapsible prompt helper section under the main prompt textarea.
+
+The prompt helper should support these modes:
+
+1. General image helper
+2. Poster design helper
+3. Image-to-image helper when applicable
+
+Recommended UI structure:
+
+```text
+Main prompt textarea
+
+Prompt helper section
+  - General image helper
+  - Poster design helper
+  - Image-to-image helper when applicable
+
+Buttons:
+  - Generate prompt
+  - Append to prompt
+  - Clear helper fields
+```
+
+### General Image Helper Fields
+
+For text-to-image, support these optional fields:
+
+1. Subject
+2. Action / state
+3. Scene
+4. Style
+5. Lighting
+6. Camera / composition
+7. Color mood
+8. Details
+9. Quality
+10. Negative / avoid content
+
+All fields are optional.
+
+Generated prompt should only include non-empty fields.
+
+### Image-to-Image Helper Fields
+
+For image-to-image, support these optional fields:
+
+1. Edit goal
+2. Keep unchanged
+3. Change target
+4. Reference style
+5. Scene change
+6. Lighting change
+7. Details
+8. Similarity requirement
+9. Negative / avoid content
+
+All fields are optional.
+
+Generated prompt should emphasize what to keep and what to change.
+
+### Poster Design Helper Fields
+
+Add a separate poster-specific helper section.
+
+Fields:
+
+1. Poster purpose
+2. Theme / key message
+3. Target audience
+4. Main visual
+5. Poster style
+6. Color scheme
+7. Layout
+8. Aspect ratio / usage
+9. Headline
+10. Subheadline
+11. CTA text
+12. Reserve text area
+13. Background only / no actual text
+14. Negative / avoid content
+
+All fields are optional.
+
+### Poster Prompt Behavior
+
+Poster prompt generation must use a poster-specific template.
+
+The generated prompt should describe:
+
+1. Poster purpose
+2. Target audience
+3. Core theme or selling point
+4. Main visual
+5. Visual style
+6. Color scheme
+7. Layout hierarchy
+8. Reserved text areas
+9. Aspect ratio or usage
+10. Negative constraints
+
+If `background only / no actual text` is enabled, instruct the image model to generate a no-text poster background with clear reserved areas for headline, subheadline, and CTA.
+
+If `reserve text area` is enabled, instruct the image model to leave clean and readable empty regions for text.
+
+Important:
+
+1. Do not rely on the image model to generate accurate Chinese text.
+2. Prefer no-text poster background for production-quality poster workflows.
+3. The app may later render real headline, subheadline, and CTA text on top of the generated poster background.
+
+### Prompt Composition Rules
+
+Use natural readable sentences.
+
+Only include fields that are not empty.
+
+Do not generate awkward placeholder text for empty fields.
+
+Do not duplicate content already in the main prompt unless the user explicitly taps Append.
+
+If the main prompt has content and the user taps Append, append the generated helper prompt after the existing prompt.
+
+If the user taps Generate, replace the main prompt with the generated helper prompt.
+
+### Data Target
+
+Submit the final prompt string to existing generation APIs.
+
+Do not require backend API changes unless metadata already supports prompt blocks.
+
+If job metadata supports it, save helper fields under:
+
+```json
+{
+  "prompt_blocks": {
+    "general": {},
+    "image_to_image": {},
+    "poster": {}
+  }
+}
+```
+
+Do not make prompt blocks required in backend validation.
+
+Do not break existing:
+
+1. Text-to-image flow
+2. Image-to-image flow
+3. Brush-mask local edit flow
+4. Zpay payment flow
+5. Auth flow
+
+### Suggested Prompt Templates
+
+General text-to-image template:
+
+```text
+Generate an image of {subject}. {action_state}. The scene is {scene}. The style is {style}. Lighting: {lighting}. Composition: {camera_composition}. Color mood: {color_mood}. Details: {details}. Quality: {quality}. Avoid: {negative}.
+```
+
+Image-to-image template:
+
+```text
+Based on the input image, {edit_goal}. Keep unchanged: {keep_unchanged}. Change: {change_target}. Style: {reference_style}. Scene change: {scene_change}. Lighting change: {lighting_change}. Details: {details}. Similarity requirement: {similarity_requirement}. Avoid: {negative}.
+```
+
+Poster design template:
+
+```text
+Create a {poster_purpose} poster for {target_audience}. The core theme is {theme}. The main visual is {main_visual}. Use a {poster_style} style with {color_scheme} colors. Layout: {layout}. Aspect ratio / usage: {aspect_ratio_usage}. Reserve clear areas for headline, subheadline, and CTA if requested. If background-only mode is enabled, do not generate any actual readable text, only create a clean poster background and visual layout. Avoid: {negative}.
+```
+
+### Testing Requirements
+
+Add or run tests where practical:
+
+1. Existing manual prompt input still works.
+2. Empty helper fields do not block generation.
+3. Generate prompt uses only non-empty fields.
+4. Append prompt keeps existing prompt content.
+5. Clear helper fields does not clear the main prompt.
+6. Poster background-only mode adds no-text instructions.
+7. Poster reserve-text mode adds text-area instructions.
+8. Text-to-image flow still submits final prompt.
+9. Image-to-image flow still submits final prompt.
+10. Flutter analyze or Dart analyze passes, or failures are clearly documented.
+
+### Important Constraints
+
+1. Do not rewrite the whole project.
+2. Do not recreate backend, mobile, or admin.
+3. Do not upgrade major dependencies unless necessary and explained.
+4. Do not change image generation APIs unless necessary.
+5. Do not remove existing prompt input behavior.
+6. Do not make helper fields required.
+7. Do not store secrets in frontend code.
+8. Keep previous features working.

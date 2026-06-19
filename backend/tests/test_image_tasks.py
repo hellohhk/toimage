@@ -314,16 +314,14 @@ class TestImageTaskConfig:
         assert text_to_image_task.name == "app.workers.image_tasks.text_to_image_task"
         assert text_to_image_task.queue == "image_generation"
 
-    def test_all_four_tasks_have_correct_names(self):
+    def test_all_active_tasks_have_correct_names(self):
         from app.workers.image_tasks import (
             text_to_image_task,
             image_to_image_task,
-            multi_image_fusion_task,
             edit_image_task,
         )
         assert text_to_image_task.name == "app.workers.image_tasks.text_to_image_task"
         assert image_to_image_task.name == "app.workers.image_tasks.image_to_image_task"
-        assert multi_image_fusion_task.name == "app.workers.image_tasks.multi_image_fusion_task"
         assert edit_image_task.name == "app.workers.image_tasks.edit_image_task"
 
     def test_app_exception_error_details_are_preserved(self):

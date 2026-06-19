@@ -12,6 +12,7 @@ and full prompt are NEVER logged.
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -288,8 +289,9 @@ class OpenAIImageClient:
     def generate_image_to_image(
         self,
         prompt: str,
-        input_image_path: str | Path,
+        input_image_path: str | Path | None = None,
         *,
+        input_image_paths: list[str | Path] | None = None,
         image_size: str = "1024x1024",
         quality: str = "high",
         output_format: str = "png",
@@ -304,59 +306,29 @@ class OpenAIImageClient:
         )
         with Timer() as t:
             try:
+                image_paths = list(input_image_paths or [])
+                if input_image_path is not None:
+                    image_paths.insert(0, input_image_path)
+                if not image_paths:
+                    raise ValueError("At least one reference image path is required")
+
                 kwargs = self._build_edit_kwargs(
                     prompt, image_size, quality, output_format, result_count,
                 )
                 kwargs["prompt"] = prompt
 
-                with open(input_image_path, "rb") as image_file:
-                    kwargs["image"] = image_file
+                with ExitStack() as stack:
+                    image_files = [
+                        stack.enter_context(open(str(path), "rb"))
+                        for path in image_paths
+                    ]
+                    kwargs["image"] = image_files[0] if len(image_files) == 1 else image_files
                     response = self._client.images.edit(**kwargs)
                 return self._parse_response(response, t.ms)
             except Exception as exc:
                 logger.warning(
                     "openai_call_failed",
                     method="generate_image_to_image",
-                    model=self._model,
-                    elapsed_ms=round(t.ms, 1),
-                )
-                raise self._handle_api_error(exc) from exc
-
-    def generate_multi_image_fusion(
-        self,
-        prompt: str,
-        input_image_paths: list[str | Path],
-        *,
-        image_size: str = "1024x1024",
-        quality: str = "high",
-        output_format: str = "png",
-        result_count: int = 1,
-    ) -> ImageResult:
-        self._log_call(
-            method="generate_multi_image_fusion",
-            model=self._model,
-            n=result_count,
-            elapsed_ms=0.0,
-        )
-        with Timer() as t:
-            try:
-                kwargs = self._build_edit_kwargs(
-                    prompt, image_size, quality, output_format, result_count,
-                )
-
-                files = []
-                try:
-                    files = [open(str(p), "rb") for p in input_image_paths]
-                    kwargs["images"] = files
-                    response = self._client.images.edit(**kwargs)
-                finally:
-                    for file_obj in files:
-                        file_obj.close()
-                return self._parse_response(response, t.ms)
-            except Exception as exc:
-                logger.warning(
-                    "openai_call_failed",
-                    method="generate_multi_image_fusion",
                     model=self._model,
                     elapsed_ms=round(t.ms, 1),
                 )

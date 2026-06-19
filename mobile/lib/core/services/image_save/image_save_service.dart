@@ -16,11 +16,13 @@ class ImageSaveService {
     required String url,
     String? assetId,
     int? index,
+    String? downloadPath,
   }) {
     return impl.saveImageFromUrl(
       url: url,
       assetId: assetId,
       index: index,
+      downloadPath: downloadPath,
     );
   }
 }

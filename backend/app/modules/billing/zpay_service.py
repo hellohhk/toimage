@@ -7,9 +7,10 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Mapping
+from typing import Any, Mapping
 from urllib.parse import urlencode
 
+import httpx
 from fastapi import status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +30,8 @@ class ZpayOrderResult:
     order_id: uuid.UUID
     out_trade_no: str
     pay_url: str
+    payment_mode: str
+    qr_code_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -91,8 +94,12 @@ class ZpayService:
         user_id: uuid.UUID,
         product_id: str,
         pay_type: str,
+        payment_mode: str = "page",
+        client_ip: str = "127.0.0.1",
     ) -> ZpayOrderResult:
         config = await self._load_enabled_config()
+        if payment_mode not in {"page", "api"}:
+            raise AppException("ZPAY_PAYMENT_MODE_INVALID", "Unsupported Zpay payment mode", status.HTTP_400_BAD_REQUEST)
         if pay_type not in config.supported_pay_types:
             raise AppException("ZPAY_PAY_TYPE_UNSUPPORTED", "Unsupported Zpay pay_type", status.HTTP_400_BAD_REQUEST)
 
@@ -112,10 +119,15 @@ class ZpayService:
             order_id=out_trade_no,
             amount_cents=product.price_cents,
             currency=product.currency or "CNY",
-            raw_receipt={"provider": ZPAY_PLATFORM, "status": "pending", "pay_type": pay_type},
+            raw_receipt={
+                "provider": ZPAY_PLATFORM,
+                "status": "pending",
+                "pay_type": pay_type,
+                "payment_mode": payment_mode,
+            },
         )
 
-        params = {
+        base_params = {
             "pid": config.pid,
             "type": pay_type,
             "out_trade_no": out_trade_no,
@@ -123,11 +135,37 @@ class ZpayService:
             "return_url": config.return_url,
             "name": product.name,
             "money": _cents_to_yuan(product.price_cents),
+        }
+        if payment_mode == "api":
+            api_params = {
+                **base_params,
+                "clientip": client_ip or "127.0.0.1",
+                "device": "pc",
+                "sign_type": config.sign_type,
+            }
+            api_params["sign"] = sign_zpay_params(api_params, config.key)
+            api_result = await self._create_api_payment(config, api_params)
+            return ZpayOrderResult(
+                order_id=payment.id,
+                out_trade_no=out_trade_no,
+                pay_url=api_result["pay_url"] or api_result["qr_code_url"],
+                payment_mode=payment_mode,
+                qr_code_url=api_result["qr_code_url"],
+            )
+
+        page_params = {
+            **base_params,
+            "sitename": config.site_name,
             "sign_type": config.sign_type,
         }
-        params["sign"] = sign_zpay_params(params, config.key)
-        pay_url = f"{_join_url(config.gateway_url, config.submit_path)}?{urlencode(params)}"
-        return ZpayOrderResult(order_id=payment.id, out_trade_no=out_trade_no, pay_url=pay_url)
+        page_params["sign"] = sign_zpay_params(page_params, config.key)
+        pay_url = f"{_join_url(config.gateway_url, config.submit_path)}?{urlencode(page_params)}"
+        return ZpayOrderResult(
+            order_id=payment.id,
+            out_trade_no=out_trade_no,
+            pay_url=pay_url,
+            payment_mode=payment_mode,
+        )
 
     async def get_user_order_status(self, *, user_id: uuid.UUID, order_id: uuid.UUID) -> BillingOrderStatus:
         payment = await self.repo.get_payment_by_id(order_id, user_id=user_id)
@@ -212,6 +250,77 @@ class ZpayService:
             original_transaction_id=transaction_id,
             latest_transaction_id=transaction_id,
         )
+
+    async def _create_api_payment(
+        self,
+        config: ZpayInternalConfig,
+        params: Mapping[str, object | None],
+    ) -> dict[str, str]:
+        url = _join_url(config.gateway_url, config.mapi_path)
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.post(url, data=params)
+                response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise AppException("ZPAY_API_REQUEST_FAILED", "Failed to create Zpay API payment", status.HTTP_502_BAD_GATEWAY) from exc
+
+        return self._parse_api_result(config, response)
+
+    def _parse_api_result(
+        self,
+        config: ZpayInternalConfig,
+        response: httpx.Response,
+    ) -> dict[str, str]:
+        payload = self._parse_api_response(response)
+        code = str(payload.get("code") or payload.get("status") or "").strip()
+        if code and code not in {"1", "200", "success", "SUCCESS"}:
+            message = str(payload.get("msg") or payload.get("message") or "Zpay API payment creation failed")
+            raise AppException("ZPAY_API_CREATE_FAILED", message, status.HTTP_502_BAD_GATEWAY)
+
+        qr_code_url = self._first_text(
+            payload,
+            "img",
+            "image",
+            "qr_code_url",
+            "qr_img",
+            "qrcode_img",
+        )
+        qr_code_content = self._first_text(
+            payload,
+            "qrcode",
+            "qr_code",
+            "code_url",
+        )
+        pay_url = self._first_text(payload, "payurl", "pay_url", "url", "payurl2")
+        if not qr_code_url and qr_code_content:
+            qr_code_url = f"{_join_url(config.gateway_url, '/qrcode.php')}?{urlencode({'data': qr_code_content})}"
+        if not qr_code_url and not qr_code_content and not pay_url:
+            raise AppException("ZPAY_API_QR_MISSING", "Zpay API response did not include a QR code URL", status.HTTP_502_BAD_GATEWAY)
+        return {
+            "qr_code_url": qr_code_url or qr_code_content or pay_url,
+            "pay_url": pay_url or qr_code_url or qr_code_content,
+        }
+
+    @staticmethod
+    def _parse_api_response(response: httpx.Response) -> Mapping[str, Any]:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise AppException("ZPAY_API_RESPONSE_INVALID", "Invalid Zpay API response", status.HTTP_502_BAD_GATEWAY) from exc
+        if not isinstance(data, Mapping):
+            raise AppException("ZPAY_API_RESPONSE_INVALID", "Invalid Zpay API response", status.HTTP_502_BAD_GATEWAY)
+        return data
+
+    @staticmethod
+    def _first_text(payload: Mapping[str, Any], *keys: str) -> str:
+        for key in keys:
+            value = payload.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+        return ""
 
     def _verify_notify_payload(self, payload: Mapping[str, object | None], config: ZpayInternalConfig) -> None:
         expected_sign = sign_zpay_params(payload, config.key)

@@ -11,6 +11,7 @@ from app.modules.admin.configs.secure_service import AdminSecureConfigService
 from app.modules.admin.payments.schemas import AdminPaymentListFilter
 from app.modules.admin.auth.service import create_admin_jwt
 from app.modules.billing.zpay_service import ZpayService, sign_zpay_params
+from app.repositories.billing import _compatible_product_platforms
 from tests.conftest import auth_a, client, user_a_id, user_b_id
 from tests.test_admin_configs_announcements import mock_admin, mock_config
 
@@ -19,6 +20,7 @@ def _zpay_config() -> ZpayInternalConfig:
     return ZpayInternalConfig(
         enabled=True,
         gateway_url="https://zpay.example.com",
+        site_name="SuiXin Image",
         pid="1001",
         key="merchant-secret",
         sign_type="MD5",
@@ -85,22 +87,24 @@ class TestAdminZpaySecureConfig:
         service._get_config = AsyncMock(return_value=None)
 
         with pytest.raises(Exception) as exc_info:
-            await service.update_zpay(
-                data=ZpaySecureConfigUpdateRequest(
-                    enabled=True,
-                    gateway_url="https://zpay.example.com",
-                    pid="1001",
-                    key="merchant-secret",
-                    sign_type="MD5",
-                    submit_path="/submit.php",
-                    mapi_path="/mapi.php",
-                    api_path="/api.php",
-                    supported_pay_types=["alipay", "wxpay"],
-                    notify_url="https://api.example.com/v1/billing/zpay/notify",
-                    return_url="https://app.example.com/payment/result",
-                ),
-                admin=mock_admin(),
-            )
+            with patch("app.modules.admin.configs.secure_service.has_config_encryption_key", return_value=False):
+                await service.update_zpay(
+                    data=ZpaySecureConfigUpdateRequest(
+                        enabled=True,
+                        gateway_url="https://zpay.example.com",
+                        site_name="SuiXin Image",
+                        pid="1001",
+                        key="merchant-secret",
+                        sign_type="MD5",
+                        submit_path="/submit.php",
+                        mapi_path="/mapi.php",
+                        api_path="/api.php",
+                        supported_pay_types=["alipay", "wxpay"],
+                        notify_url="https://api.example.com/v1/billing/zpay/notify",
+                        return_url="https://app.example.com/payment/result",
+                    ),
+                    admin=mock_admin(),
+                )
 
         assert getattr(exc_info.value, "code", "") == "CONFIG_ENCRYPTION_KEY_NOT_CONFIGURED"
 
@@ -120,6 +124,7 @@ class TestAdminZpaySecureConfig:
                 data=ZpaySecureConfigUpdateRequest(
                     enabled=True,
                     gateway_url="https://zpay.example.com",
+                    site_name="SuiXin Image",
                     pid="1001",
                     key="merchant-secret",
                     sign_type="MD5",
@@ -153,6 +158,7 @@ class TestAdminZpaySecureConfig:
             config_value={
                 "enabled": True,
                 "gateway_url": "https://zpay.example.com",
+                "site_name": "SuiXin Image",
                 "pid": "1001",
                 "key_ciphertext": existing_ciphertext,
                 "sign_type": "MD5",
@@ -175,6 +181,7 @@ class TestAdminZpaySecureConfig:
                 data=ZpaySecureConfigUpdateRequest(
                     enabled=True,
                     gateway_url="https://zpay.example.com",
+                    site_name="SuiXin Image",
                     pid="1001",
                     key="",
                     sign_type="MD5",
@@ -213,10 +220,72 @@ class TestZpayService:
         assert query["type"] == ["alipay"]
         assert query["money"] == ["9.90"]
         assert query["out_trade_no"] == [payment.order_id]
+        assert query["sitename"] == ["SuiXin Image"]
         assert "sign" in query
         service.repo.create_payment.assert_awaited_once()
         assert service.repo.create_payment.call_args.kwargs["platform"] == "zpay"
         assert service.repo.create_payment.call_args.kwargs["transaction_id"] is None
+
+    async def test_create_order_api_mode_returns_qr_code(self, user_a_id):
+        session = MagicMock()
+        service = ZpayService(session)
+        product = _product()
+        payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
+        service._load_enabled_config = AsyncMock(return_value=_zpay_config())
+        service.repo.get_product = AsyncMock(return_value=product)
+        service.repo.create_payment = AsyncMock(return_value=payment)
+        service._new_out_trade_no = lambda: payment.order_id
+
+        with patch.object(
+            service,
+            "_create_api_payment",
+            new=AsyncMock(return_value={
+                "qr_code_url": "https://zpay.example.com/qrcode.png",
+                "pay_url": "https://zpay.example.com/pay/ZP202606180001",
+            }),
+        ) as mock_api:
+            result = await service.create_order(
+                user_id=user_a_id,
+                product_id="credits_100",
+                pay_type="alipay",
+                payment_mode="api",
+                client_ip="203.0.113.9",
+            )
+
+        assert result.payment_mode == "api"
+        assert result.qr_code_url == "https://zpay.example.com/qrcode.png"
+        assert result.pay_url == "https://zpay.example.com/pay/ZP202606180001"
+        mock_api.assert_awaited_once()
+        api_params = mock_api.call_args.args[1]
+        assert api_params["clientip"] == "203.0.113.9"
+        assert api_params["device"] == "pc"
+        assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["payment_mode"] == "api"
+
+    async def test_create_order_uses_zpay_product_lookup_compatible_with_web_products(self, user_a_id):
+        service = ZpayService(MagicMock())
+        product = _product(product_id="sub_monthly", product_type="subscription", monthly_quota=100, price_cents=1990)
+        payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
+        service._load_enabled_config = AsyncMock(return_value=_zpay_config())
+        service.repo.get_product = AsyncMock(return_value=product)
+        service.repo.create_payment = AsyncMock(return_value=payment)
+        service._new_out_trade_no = lambda: payment.order_id
+
+        await service.create_order(user_id=user_a_id, product_id="sub_monthly", pay_type="alipay")
+
+        service.repo.get_product.assert_awaited_once_with("zpay", "sub_monthly")
+
+    def test_api_payment_builds_qrcode_image_url_from_qrcode_content(self):
+        service = ZpayService(MagicMock())
+        response = MagicMock()
+        response.json.return_value = {
+            "code": "1",
+            "qrcode": "https://zpay.example.com/pay/ZP202606180001",
+        }
+
+        result = service._parse_api_result(_zpay_config(), response)
+
+        assert result["qr_code_url"].startswith("https://zpay.example.com/qrcode.php?data=")
+        assert result["pay_url"] == result["qr_code_url"]
 
     async def test_notify_success_grants_credits_once(self, user_a_id):
         session = MagicMock()
@@ -303,6 +372,11 @@ def test_admin_payment_filter_accepts_zpay_platform():
     assert filters.platform == "zpay"
 
 
+def test_zpay_product_lookup_includes_legacy_web_products():
+    assert _compatible_product_platforms("zpay") == ["zpay", "web"]
+    assert _compatible_product_platforms("android") == ["android"]
+
+
 class TestZpayAPI:
     @patch("app.modules.billing.router.BillingRepository")
     def test_user_can_list_credit_transactions(self, mock_repo_cls, client, auth_a, user_a_id):
@@ -342,17 +416,24 @@ class TestZpayAPI:
             order_id=order_id,
             out_trade_no="ZP202606180001",
             pay_url="https://zpay.example.com/submit.php?pid=1001",
+            payment_mode="api",
+            qr_code_url="https://zpay.example.com/qrcode.png",
         )
 
         response = client.post(
             "/v1/billing/zpay/create-order",
             headers=auth_a,
-            json={"product_id": "credits_100", "pay_type": "alipay"},
+            json={"product_id": "credits_100", "pay_type": "alipay", "payment_mode": "api"},
         )
 
         assert response.status_code == 200, response.json()
-        assert response.json()["data"]["order_id"] == str(order_id)
+        data = response.json()["data"]
+        assert data["order_id"] == str(order_id)
+        assert data["payment_mode"] == "api"
+        assert data["qr_code_url"] == "https://zpay.example.com/qrcode.png"
         assert mock_create_order.call_args.kwargs["user_id"] == user_a_id
+        assert mock_create_order.call_args.kwargs["payment_mode"] == "api"
+        assert mock_create_order.call_args.kwargs["client_ip"] == "testclient"
 
     def test_admin_token_cannot_create_zpay_order(self, client):
         admin = mock_admin()

@@ -37,7 +37,7 @@ type ProductFilterValues = {
 
 type ProductFormValues = ProductPayload;
 
-const platformOptions = ['ios', 'android', 'wechat', 'web', 'admin', 'zpay'].map((value) => ({ label: value, value }));
+const platformOptions = ['zpay', 'web', 'ios', 'android', 'wechat', 'admin'].map((value) => ({ label: value, value }));
 const productTypeOptions = [
   { label: '积分包', value: 'credit_pack' },
   { label: '订阅套餐', value: 'subscription' },
@@ -103,7 +103,7 @@ export default function ProductsPage() {
   const openCreate = () => {
     setEditingProduct(null);
     productForm.resetFields();
-    productForm.setFieldsValue({ platform: 'web', product_type: 'credit_pack', active: true, credits: 0, monthly_quota: 0 });
+    productForm.setFieldsValue({ platform: 'zpay', product_type: 'credit_pack', active: true, credits: 0, monthly_quota: 0 });
     setDrawerOpen(true);
   };
 

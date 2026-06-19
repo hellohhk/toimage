@@ -300,31 +300,26 @@ class TestImageToImage:
 
         mock_oc.images.edit.assert_called_once()
 
-
-# ─── generate_multi_image_fusion ────────────────────────────────────────────────
-
-class TestMultiImageFusion:
-    def test_multiple_files_opened(self, mock_openai_client):
+    def test_accepts_multiple_reference_images(self, mock_openai_client):
         client, mock_oc = mock_openai_client
         mock_oc.images.edit.return_value = _mock_images_response(
-            base64.b64encode(b"fused").decode()
+            base64.b64encode(b"result").decode()
         )
 
-        with patch("builtins.open", side_effect=[
-            io.BytesIO(b"img1"),
-            io.BytesIO(b"img2"),
-            io.BytesIO(b"img3"),
-        ]):
-            result = client.generate_multi_image_fusion(
-                prompt="blend these",
-                input_image_paths=["/a/1.png", "/b/2.png", "/c/3.png"],
+        with patch("builtins.open") as mock_open:
+            mock_open.side_effect = [
+                io.BytesIO(b"person"),
+                io.BytesIO(b"clothes"),
+                io.BytesIO(b"background"),
+            ]
+            client.generate_image_to_image(
+                prompt="combine references",
+                input_image_paths=["person.png", "clothes.png", "background.jpg"],
             )
 
         call_kwargs = mock_oc.images.edit.call_args.kwargs
-        assert call_kwargs["prompt"] == "blend these"
-        assert "quality" not in call_kwargs
-        assert call_kwargs["extra_body"] == {"quality": "high"}
-        assert len(result.images) == 1
+        assert isinstance(call_kwargs["image"], list)
+        assert len(call_kwargs["image"]) == 3
 
 
 # ─── edit_image_with_mask ───────────────────────────────────────────────────────

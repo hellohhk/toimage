@@ -3,13 +3,14 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/api/api_result.dart';
 import '../../core/models/asset_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/asset_repository.dart';
 import '../../core/repositories/job_repository.dart';
-import '../../core/theme/app_theme.dart';
+import '../../shared/widgets/redesign.dart';
 import '../job/job_result_screen.dart';
 
 class ImageEditScreen extends StatefulWidget {
@@ -37,22 +38,15 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('局部编辑'),
-        actions: [
-          IconButton(
-            tooltip: '选择图片',
-            onPressed: _isSubmitting ? null : _pickImage,
-            icon: const Icon(Icons.add_photo_alternate_outlined),
-          ),
-        ],
-      ),
-      body: SafeArea(
+      backgroundColor: RedesignColors.page,
+      body: RedesignPage(
+        padding: EdgeInsets.zero,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 28),
           children: [
+            _EditHeader(onPickImage: _isSubmitting ? null : _pickImage),
+            const SizedBox(height: 16),
             _EditorSurface(
               image: _image,
               strokes: _strokes,
@@ -71,18 +65,24 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
               onClear: _clearMask,
             ),
             const SizedBox(height: 16),
-            TextField(
-              controller: _promptCtrl,
-              minLines: 3,
-              maxLines: 5,
-              enabled: !_isSubmitting,
-              decoration: const InputDecoration(
-                labelText: '编辑提示词',
-                hintText: '例如：把选中的区域改成一束红玫瑰',
-                border: OutlineInputBorder(),
+            const RSectionTitle(title: '编辑提示词'),
+            const SizedBox(height: 10),
+            RGlassCard(
+              padding: const EdgeInsets.all(16),
+              borderRadius: BorderRadius.circular(18),
+              child: TextField(
+                controller: _promptCtrl,
+                minLines: 3,
+                maxLines: 5,
+                enabled: !_isSubmitting,
+                decoration: const InputDecoration(
+                  border: InputBorder.none,
+                  hintText: '例如：把涂抹区域改成一束红玫瑰，保持背景、光线和构图不变',
+                  hintStyle: TextStyle(color: RedesignColors.muted, height: 1.5),
+                ),
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             _QualitySelector(
               value: _quality,
               enabled: !_isSubmitting,
@@ -92,24 +92,32 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
               const SizedBox(height: 12),
               Text(
                 _status!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+                style: const TextStyle(
+                  color: RedesignColors.muted,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ],
             const SizedBox(height: 18),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: _isSubmitting ? null : _submit,
-                icon: _isSubmitting
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.auto_fix_high),
-                label: Text(_isSubmitting ? '提交中...' : '生成编辑结果'),
+            RGradientButton(
+              onPressed: _isSubmitting ? null : _submit,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_isSubmitting)
+                    const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  else
+                    const Icon(Icons.auto_fix_high_rounded),
+                  const SizedBox(width: 10),
+                  Text(_isSubmitting ? '提交中...' : '生成编辑结果'),
+                ],
               ),
             ),
           ],
@@ -256,8 +264,7 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
         _status = null;
       });
       await Navigator.of(context).push<JobModel>(
-        MaterialPageRoute(
-            builder: (_) => JobResultScreen(createJob: createJob)),
+        MaterialPageRoute(builder: (_) => JobResultScreen(createJob: createJob)),
       );
     } catch (error) {
       if (!mounted) return;
@@ -297,8 +304,11 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
         ..style = PaintingStyle.stroke
         ..strokeWidth = stroke.width;
       if (stroke.points.length == 1) {
-        canvas.drawCircle(stroke.points.first, stroke.width / 2,
-            Paint()..blendMode = BlendMode.clear);
+        canvas.drawCircle(
+          stroke.points.first,
+          stroke.width / 2,
+          Paint()..blendMode = BlendMode.clear,
+        );
       } else {
         for (var i = 1; i < stroke.points.length; i++) {
           canvas.drawLine(stroke.points[i - 1], stroke.points[i], paint);
@@ -354,9 +364,53 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: AppTheme.error,
+        backgroundColor: RedesignColors.danger,
         behavior: SnackBarBehavior.floating,
       ),
+    );
+  }
+}
+
+class _EditHeader extends StatelessWidget {
+  final VoidCallback? onPickImage;
+
+  const _EditHeader({required this.onPickImage});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        IconButton(
+          icon: const Icon(Icons.arrow_back_ios_new_rounded),
+          onPressed: () => context.go('/create'),
+        ),
+        Expanded(
+          child: Column(
+            children: [
+              Text(
+                '图片编辑',
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      color: RedesignColors.text,
+                      fontWeight: FontWeight.w900,
+                    ),
+              ),
+              const SizedBox(height: 2),
+              const Text(
+                '涂抹需要修改的区域',
+                style: TextStyle(
+                  color: RedesignColors.muted,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+        IconButton(
+          tooltip: '选择图片',
+          onPressed: onPickImage,
+          icon: const Icon(Icons.add_photo_alternate_outlined),
+        ),
+      ],
     );
   }
 }
@@ -380,81 +434,89 @@ class _EditorSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final viewportHeight = MediaQuery.sizeOf(context).height;
     final height = math.min(520.0, math.max(320.0, viewportHeight * 0.52));
 
-    return Container(
-      height: height,
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-            color: theme.colorScheme.outline.withValues(alpha: 0.12)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: image == null
-          ? InkWell(
-              onTap: onPickImage,
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.add_photo_alternate_outlined,
-                        size: 56, color: theme.colorScheme.primary),
-                    const SizedBox(height: 12),
-                    Text('选择图片', style: theme.textTheme.titleMedium),
-                  ],
-                ),
-              ),
-            )
-          : LayoutBuilder(
-              builder: (context, constraints) {
-                final boxSize =
-                    Size(constraints.maxWidth, constraints.maxHeight);
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanStart: (details) =>
-                      onPanStart(details.localPosition, boxSize),
-                  onPanUpdate: (details) =>
-                      onPanUpdate(details.localPosition, boxSize),
-                  onPanEnd: (_) => onPanEnd(),
-                  onPanCancel: onPanEnd,
-                  child: Stack(
-                    fit: StackFit.expand,
+    return RGlassCard(
+      padding: EdgeInsets.zero,
+      borderRadius: BorderRadius.circular(18),
+      child: SizedBox(
+        height: height,
+        child: image == null
+            ? InkWell(
+                onTap: onPickImage,
+                child: const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Image.memory(image!.bytes!, fit: BoxFit.contain),
-                      CustomPaint(
-                        painter: _MaskPainter(
-                          imageWidth: image!.width,
-                          imageHeight: image!.height,
-                          strokes: strokes,
+                      Icon(Icons.add_photo_alternate_outlined,
+                          size: 58, color: RedesignColors.primary),
+                      SizedBox(height: 12),
+                      Text(
+                        '选择图片',
+                        style: TextStyle(
+                          color: RedesignColors.text,
+                          fontWeight: FontWeight.w900,
+                          fontSize: 18,
                         ),
                       ),
-                      Positioned(
-                        left: 12,
-                        top: 12,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.56),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 9, vertical: 5),
-                            child: Text(
-                              '${image!.width} x ${image!.height}',
-                              style: const TextStyle(
-                                  color: Colors.white, fontSize: 12),
-                            ),
-                          ),
-                        ),
+                      SizedBox(height: 4),
+                      Text(
+                        '上传后在画面上涂抹编辑区域',
+                        style: TextStyle(color: RedesignColors.muted),
                       ),
                     ],
                   ),
-                );
-              },
-            ),
+                ),
+              )
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final boxSize =
+                      Size(constraints.maxWidth, constraints.maxHeight);
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onPanStart: (details) =>
+                        onPanStart(details.localPosition, boxSize),
+                    onPanUpdate: (details) =>
+                        onPanUpdate(details.localPosition, boxSize),
+                    onPanEnd: (_) => onPanEnd(),
+                    onPanCancel: onPanEnd,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.memory(image!.bytes!, fit: BoxFit.contain),
+                        CustomPaint(
+                          painter: _MaskPainter(
+                            imageWidth: image!.width,
+                            imageHeight: image!.height,
+                            strokes: strokes,
+                          ),
+                        ),
+                        Positioned(
+                          left: 12,
+                          top: 12,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.56),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 9, vertical: 5),
+                              child: Text(
+                                '${image!.width} x ${image!.height}',
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 12),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+      ),
     );
   }
 }
@@ -478,18 +540,12 @@ class _ToolPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
+    return RGlassCard(
       padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-            color: theme.colorScheme.outline.withValues(alpha: 0.12)),
-      ),
+      borderRadius: BorderRadius.circular(16),
       child: Row(
         children: [
-          const Icon(Icons.brush_outlined),
+          const Icon(Icons.brush_outlined, color: RedesignColors.text),
           Expanded(
             child: Slider(
               value: brushDiameter,
@@ -503,12 +559,12 @@ class _ToolPanel extends StatelessWidget {
           IconButton(
             tooltip: '撤销',
             onPressed: canUndo ? onUndo : null,
-            icon: const Icon(Icons.undo),
+            icon: const Icon(Icons.undo_rounded),
           ),
           IconButton(
             tooltip: '清空',
             onPressed: canClear ? onClear : null,
-            icon: const Icon(Icons.delete_outline),
+            icon: const Icon(Icons.delete_outline_rounded),
           ),
         ],
       ),
@@ -560,7 +616,7 @@ class _MaskPainter extends CustomPainter {
     final scale = rect.width / imageWidth;
 
     final paint = Paint()
-      ..color = const Color(0xFFE11D48).withValues(alpha: 0.46)
+      ..color = RedesignColors.danger.withValues(alpha: 0.46)
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;
@@ -569,7 +625,10 @@ class _MaskPainter extends CustomPainter {
       paint.strokeWidth = stroke.width * scale;
       if (stroke.points.length == 1) {
         canvas.drawCircle(
-            _toScreen(stroke.points.first, rect), paint.strokeWidth / 2, paint);
+          _toScreen(stroke.points.first, rect),
+          paint.strokeWidth / 2,
+          paint,
+        );
       } else {
         for (var i = 1; i < stroke.points.length; i++) {
           canvas.drawLine(

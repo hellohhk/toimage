@@ -134,7 +134,6 @@ async def get_dashboard_summary(
         "quick_actions": [
             {"mode": "text_to_image", "label": "文字生图", "path": "/create?mode=text_to_image"},
             {"mode": "image_to_image", "label": "参考图生成", "path": "/create?mode=image_to_image"},
-            {"mode": "multi_image_fusion", "label": "多图融合", "path": "/create?mode=multi_image_fusion"},
             {"mode": "edit_image", "label": "局部编辑", "path": "/image-edit"},
         ],
     })

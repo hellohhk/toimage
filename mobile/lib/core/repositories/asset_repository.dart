@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import '../api/api_client.dart';
@@ -157,6 +158,14 @@ class AssetRepository {
     void Function(UploadProgress progress)? onProgress,
     void Function()? onConfirming,
   }) async {
+    if (kIsWeb) {
+      return _uploadViaBackend(
+        meta: meta,
+        assetType: assetType,
+        onProgress: onProgress,
+      );
+    }
+
     // 1. Get pre-signed URL
     final urlResult = await _getUploadUrl(meta, assetType: assetType);
     return switch (urlResult) {
@@ -168,6 +177,57 @@ class AssetRepository {
         onConfirming: onConfirming,
       ),
     };
+  }
+
+  Future<ApiResult<UploadResult>> _uploadViaBackend({
+    required ImageMeta meta,
+    required String assetType,
+    void Function(UploadProgress progress)? onProgress,
+  }) async {
+    try {
+      final bytes = meta.bytes!;
+      final formData = FormData.fromMap({
+        'type': assetType,
+        'width': meta.width,
+        'height': meta.height,
+        'file': MultipartFile.fromBytes(
+          bytes,
+          filename: meta.name,
+          contentType: DioMediaType.parse(meta.mimeType),
+        ),
+      });
+      final response = await ApiClient.instance.dio.post(
+        ApiConstants.uploadAsset,
+        data: formData,
+        options: Options(contentType: 'multipart/form-data'),
+        onSendProgress: (sent, total) {
+          onProgress?.call(UploadProgress.from(sent, total));
+        },
+      );
+      final body = response.data;
+      final payload =
+          body is Map && body['success'] == true ? body['data'] : body;
+      if (payload is! Map) {
+        return const ApiError(ApiException(
+          code: 'UPLOAD_ERROR',
+          message: 'Unexpected upload response',
+        ));
+      }
+      onProgress?.call(UploadProgress.from(bytes.length, bytes.length));
+      return ApiSuccess(UploadResult(
+        assetId: payload['asset_id'].toString(),
+        meta: meta,
+        publicUrl: payload['public_url']?.toString(),
+      ));
+    } on DioException catch (e) {
+      return ApiError(ApiException(
+        code: 'UPLOAD_ERROR',
+        message: e.message ?? 'Upload failed',
+        statusCode: e.response?.statusCode,
+      ));
+    } catch (e) {
+      return ApiError(ApiException(code: 'UPLOAD_ERROR', message: e.toString()));
+    }
   }
 
   Future<ApiResult<UploadResult>> _completeUploadFlow({

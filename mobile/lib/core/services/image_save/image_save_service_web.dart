@@ -4,6 +4,7 @@ import 'dart:html' as html;
 
 import 'package:dio/dio.dart';
 
+import '../../api/api_client.dart';
 import 'image_file_naming.dart';
 import 'image_save_result.dart';
 
@@ -18,22 +19,17 @@ Future<ImageSaveResult> saveImageFromUrl({
   required String url,
   String? assetId,
   int? index,
+  String? downloadPath,
 }) async {
   final trimmedUrl = url.trim();
   if (trimmedUrl.isEmpty) {
     return const ImageSaveResult.failure('No image URL is available.');
   }
 
-  final filename = buildImageFilename(
-    assetId: assetId,
-    url: trimmedUrl,
-    index: index,
-  );
-
   try {
-    final response = await Dio().get<List<int>>(
-      trimmedUrl,
-      options: Options(responseType: ResponseType.bytes),
+    final response = await _downloadImageBytes(
+      url: trimmedUrl,
+      downloadPath: downloadPath,
     );
     final data = response.data;
     if (data == null || data.isEmpty) {
@@ -42,29 +38,45 @@ Future<ImageSaveResult> saveImageFromUrl({
 
     final contentType =
         response.headers.value(Headers.contentTypeHeader) ?? 'image/png';
+    final filename = buildImageFilename(
+      assetId: assetId,
+      url: trimmedUrl,
+      mimeType: contentType,
+      index: index,
+    );
     final blob = html.Blob([data], contentType);
     _downloadBlob(blob, filename);
-  } catch (_) {
-    _clickDownload(trimmedUrl, filename);
+    return const ImageSaveResult.success('Download started.');
+  } catch (error) {
+    return ImageSaveResult.failure('Failed to download image: $error');
+  }
+}
+
+Future<Response<List<int>>> _downloadImageBytes({
+  required String url,
+  String? downloadPath,
+}) {
+  final backendPath = downloadPath?.trim();
+  if (backendPath != null && backendPath.isNotEmpty) {
+    return ApiClient.instance.downloadBytes(backendPath);
   }
 
-  return const ImageSaveResult.success('Download started.');
+  return Dio().get<List<int>>(
+    url,
+    options: Options(responseType: ResponseType.bytes),
+  );
 }
 
 void _downloadBlob(html.Blob blob, String filename) {
   final objectUrl = html.Url.createObjectUrlFromBlob(blob);
-  try {
-    _clickDownload(objectUrl, filename);
-  } finally {
+  _clickDownload(objectUrl, filename);
+  Future<void>.delayed(const Duration(seconds: 1), () {
     html.Url.revokeObjectUrl(objectUrl);
-  }
+  });
 }
 
 void _clickDownload(String href, String filename) {
-  final anchor = html.AnchorElement(href: href)
-    ..download = filename
-    ..target = '_blank'
-    ..rel = 'noopener';
+  final anchor = html.AnchorElement(href: href)..download = filename;
 
   html.document.body?.append(anchor);
   anchor.click();

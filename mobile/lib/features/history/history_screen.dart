@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../../core/api/api_result.dart';
+import '../../core/constants/api_constants.dart';
 import '../../core/models/job_model.dart';
 import '../../core/repositories/job_repository.dart';
+import '../../core/services/image_save/image_save_service.dart';
 import '../../core/theme/app_theme.dart';
+import '../../shared/widgets/app_network_image.dart';
 import '../../shared/widgets/common_widgets.dart';
 
 class HistoryScreen extends StatefulWidget {
@@ -93,20 +96,31 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 }
 
-class _HistoryJobCard extends StatelessWidget {
+class _HistoryJobCard extends StatefulWidget {
   final JobModel job;
 
   const _HistoryJobCard({required this.job});
 
   @override
+  State<_HistoryJobCard> createState() => _HistoryJobCardState();
+}
+
+class _HistoryJobCardState extends State<_HistoryJobCard> {
+  bool _saving = false;
+
+  JobAsset? get _downloadableAsset {
+    for (final asset in widget.job.outputAssets) {
+      if (asset.publicUrl?.trim().isNotEmpty == true) return asset;
+    }
+    return null;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final imageUrl = job.outputAssets
-        .map((asset) => asset.publicUrl)
-        .whereType<String>()
-        .where((url) => url.trim().isNotEmpty)
-        .cast<String?>()
-        .firstOrNull;
+    final job = widget.job;
+    final asset = _downloadableAsset;
+    final imageUrl = asset?.publicUrl?.trim();
 
     return Container(
       decoration: BoxDecoration(
@@ -121,20 +135,61 @@ class _HistoryJobCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
-            child: imageUrl == null
-                ? const _HistoryImageFallback()
-                : Image.network(
-                    imageUrl,
-                    width: double.infinity,
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
-                    frameBuilder:
-                        (context, child, frame, wasSynchronouslyLoaded) {
-                      if (wasSynchronouslyLoaded || frame != null) return child;
-                      return const _HistoryImageLoading();
-                    },
-                    errorBuilder: (_, __, ___) => const _HistoryImageFallback(),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                imageUrl == null
+                    ? const _HistoryImageFallback()
+                    : AppNetworkImage(
+                        imageUrl,
+                        width: double.infinity,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                        frameBuilder:
+                            (context, child, frame, wasSynchronouslyLoaded) {
+                          if (wasSynchronouslyLoaded || frame != null) {
+                            return child;
+                          }
+                          return const _HistoryImageLoading();
+                        },
+                        errorBuilder: (_, __, ___) =>
+                            const _HistoryImageFallback(),
+                      ),
+                if (imageUrl != null)
+                  Positioned(
+                    top: 8,
+                    right: 8,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color:
+                            theme.colorScheme.surface.withValues(alpha: 0.92),
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.16),
+                            blurRadius: 10,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: IconButton(
+                        tooltip: ImageSaveService.actionLabel,
+                        visualDensity: VisualDensity.compact,
+                        onPressed:
+                            _saving ? null : () => _saveImage(context, asset),
+                        icon: _saving
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.download_rounded, size: 20),
+                      ),
+                    ),
                   ),
+              ],
+            ),
           ),
           Padding(
             padding: const EdgeInsets.all(12),
@@ -155,7 +210,7 @@ class _HistoryJobCard extends StatelessWidget {
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        '${_modeLabel(job.type)} · ${_dateLabel(job.createdAt)}',
+                        '${_modeLabel(job.type)} - ${_dateLabel(job.createdAt)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.labelSmall,
@@ -167,6 +222,37 @@ class _HistoryJobCard extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _saveImage(BuildContext context, JobAsset? asset) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final url = asset?.publicUrl?.trim();
+
+    if (asset == null || url == null || url.isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('No image URL is available.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    final result = await ImageSaveService.saveImageFromUrl(
+      url: url,
+      assetId: asset.assetId,
+      downloadPath: ApiConstants.assetDownload(asset.assetId),
+    );
+
+    if (!mounted) return;
+    setState(() => _saving = false);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        behavior: SnackBarBehavior.floating,
       ),
     );
   }

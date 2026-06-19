@@ -1,48 +1,48 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
 import 'core/auth/auth_controller.dart';
 import 'core/auth/auth_state.dart';
 import 'features/auth/login_screen.dart';
-import 'features/home/home_screen.dart';
-import 'features/create/create_workspace_screen.dart';
-import 'features/image_edit/image_edit_screen.dart';
 import 'features/billing/billing_screen.dart';
-import 'features/profile/profile_screen.dart';
+import 'features/create/create_workspace_screen.dart';
 import 'features/history/history_screen.dart';
+import 'features/home/home_screen.dart';
+import 'features/image_edit/image_edit_screen.dart';
+import 'features/profile/profile_screen.dart';
+import 'shared/widgets/redesign.dart';
 
 final _rootNavigatorKey = GlobalKey<NavigatorState>();
 final _shellNavigatorKey = GlobalKey<NavigatorState>();
 
 final routerProvider = Provider<GoRouter>((ref) {
-  final authState = ref.watch(authProvider);
+  final routerRefreshNotifier = _RouterRefreshNotifier();
+  ref.listen<AuthState>(
+    authProvider,
+    (_, __) => routerRefreshNotifier.notify(),
+  );
+  ref.onDispose(routerRefreshNotifier.dispose);
 
   return GoRouter(
     navigatorKey: _rootNavigatorKey,
-    initialLocation: '/',
+    refreshListenable: routerRefreshNotifier,
     redirect: (context, state) {
+      final authState = ref.read(authProvider);
       final isLoggedIn = authState.status == AuthStatus.authenticated;
       final isLoggingIn = state.matchedLocation == '/login';
       final isInitial = authState.status == AuthStatus.initial;
 
       if (isInitial) return null;
-
-      if (!isLoggedIn && !isLoggingIn) {
-        return '/login';
-      }
-      if (isLoggedIn && isLoggingIn) {
-        return '/';
-      }
+      if (!isLoggedIn && !isLoggingIn) return '/login';
+      if (isLoggedIn && isLoggingIn) return '/';
       return null;
     },
     routes: [
-      // ── Login (full-screen) ─────────────────────────────────────────────────
       GoRoute(
         path: '/login',
         builder: (context, state) => const LoginScreen(),
       ),
-
-      // ── Shell route — bottom nav persists ───────────────────────────────────
       ShellRoute(
         navigatorKey: _shellNavigatorKey,
         builder: (context, state, child) => _ShellScaffold(child: child),
@@ -51,9 +51,11 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/create',
             redirect: (context, state) =>
-                state.uri.queryParameters['mode'] == 'edit_image'
-                    ? '/image-edit'
-                    : null,
+                switch (state.uri.queryParameters['mode']) {
+              'edit_image' => '/image-edit',
+              'multi_image_fusion' => '/create?mode=text_to_image',
+              _ => null,
+            },
             builder: (context, state) => CreateWorkspaceScreen(
               initialMode: state.uri.queryParameters['mode'],
               initialPrompt: state.uri.queryParameters['prompt'],
@@ -64,18 +66,19 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const ImageEditScreen(),
           ),
           GoRoute(
-              path: '/billing',
-              builder: (context, state) => const BillingScreen()),
+            path: '/billing',
+            builder: (context, state) => const BillingScreen(),
+          ),
           GoRoute(
-              path: '/profile',
-              builder: (context, state) => const ProfileScreen()),
+            path: '/profile',
+            builder: (context, state) => const ProfileScreen(),
+          ),
           GoRoute(
-              path: '/history',
-              builder: (context, state) => const HistoryScreen()),
+            path: '/history',
+            builder: (context, state) => const HistoryScreen(),
+          ),
         ],
       ),
-
-      // ── Legacy create entry aliases ────────────────────────────────────────
       GoRoute(
         path: '/text-to-image',
         redirect: (context, state) => '/create?mode=text_to_image',
@@ -86,48 +89,69 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/image-fusion',
-        redirect: (context, state) => '/create?mode=multi_image_fusion',
+        redirect: (context, state) => '/create?mode=text_to_image',
       ),
     ],
   );
 });
 
-/// Persistent scaffold with bottom navigation bar.
+class _RouterRefreshNotifier extends ChangeNotifier {
+  void notify() => notifyListeners();
+}
+
 class _ShellScaffold extends StatelessWidget {
   final Widget child;
+
   const _ShellScaffold({required this.child});
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: RedesignColors.page,
       body: child,
-      bottomNavigationBar: BottomNavigationBar(
-        currentIndex: _calculateSelectedIndex(context),
-        onTap: (index) => _onItemTapped(index, context),
-        type: BottomNavigationBarType.fixed,
-        elevation: 8,
-        items: const [
-          BottomNavigationBarItem(
-            icon: Icon(Icons.image_outlined),
-            activeIcon: Icon(Icons.image),
-            label: '图片生成',
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.96),
+          border: Border(
+            top: BorderSide(color: RedesignColors.border.withValues(alpha: 0.8)),
           ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.add_box_outlined),
-            activeIcon: Icon(Icons.add_box),
-            label: '创作',
+        ),
+        child: SafeArea(
+          top: false,
+          child: BottomNavigationBar(
+            currentIndex: _calculateSelectedIndex(context),
+            onTap: (index) => _onItemTapped(index, context),
+            type: BottomNavigationBarType.fixed,
+            elevation: 0,
+            backgroundColor: Colors.transparent,
+            selectedItemColor: RedesignColors.primary,
+            unselectedItemColor: RedesignColors.muted,
+            selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w800),
+            unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w700),
+            items: const [
+              BottomNavigationBarItem(
+                icon: Icon(Icons.home_outlined),
+                activeIcon: Icon(Icons.home_rounded),
+                label: '首页',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.photo_library_outlined),
+                activeIcon: Icon(Icons.photo_library_rounded),
+                label: '工作区',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.favorite_border_rounded),
+                activeIcon: Icon(Icons.verified_user_rounded),
+                label: '订阅',
+              ),
+              BottomNavigationBarItem(
+                icon: Icon(Icons.person_outline_rounded),
+                activeIcon: Icon(Icons.person_rounded),
+                label: '我的',
+              ),
+            ],
           ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.workspace_premium_outlined),
-            activeIcon: Icon(Icons.workspace_premium),
-            label: '订阅',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.person_outline),
-            activeIcon: Icon(Icons.person),
-            label: '我的账户',
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -135,8 +159,9 @@ class _ShellScaffold extends StatelessWidget {
   int _calculateSelectedIndex(BuildContext context) {
     final location = GoRouterState.of(context).matchedLocation;
     if (location == '/') return 0;
-    if (location.startsWith('/create')) return 1;
-    if (location.startsWith('/image-edit')) return 1;
+    if (location.startsWith('/create') || location.startsWith('/image-edit')) {
+      return 1;
+    }
     if (location.startsWith('/billing')) return 2;
     if (location.startsWith('/profile')) return 3;
     return 0;
@@ -146,16 +171,12 @@ class _ShellScaffold extends StatelessWidget {
     switch (index) {
       case 0:
         context.go('/');
-        break;
       case 1:
         context.go('/create');
-        break;
       case 2:
         context.go('/billing');
-        break;
       case 3:
         context.go('/profile');
-        break;
     }
   }
 }

@@ -47,13 +47,13 @@ class ApiConstants {
   static const String dashboardSummary = '$apiVersion/dashboard/summary';
   static const String textToImage = '$apiVersion/jobs/text-to-image';
   static const String imageToImage = '$apiVersion/jobs/image-to-image';
-  static const String multiImageFusion = '$apiVersion/jobs/multi-image-fusion';
   static const String editImage = '$apiVersion/jobs/edit-image';
   static const String jobs = '$apiVersion/jobs';
   static const String estimateCost = '$apiVersion/jobs/estimate-cost';
 
   // Assets
   static const String uploadUrl = '$apiVersion/assets/upload-url';
+  static const String uploadAsset = '$apiVersion/assets/upload';
   static const String confirmUpload = '$apiVersion/assets/confirm';
   static const String assets = '$apiVersion/assets';
   static String assetDownload(String assetId) =>

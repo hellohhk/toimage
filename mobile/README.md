@@ -69,7 +69,6 @@ mobile/
 │   │   ├── home/            # 首页
 │   │   ├── text_to_image/   # 文生图
 │   │   ├── image_to_image/  # 图生图
-│   │   ├── image_fusion/   # 多图融合
 │   │   ├── image_edit/     # 图片编辑
 │   │   ├── job/            # 任务轮询 + 结果
 │   │   ├── history/        # 历史记录

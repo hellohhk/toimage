@@ -522,7 +522,7 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
     name="app.workers.image_tasks.image_to_image_task",
     queue="image_generation",
 )
-def image_to_image_task(self, job_id: str, reference_asset_id: str, **kwargs: Any) -> dict:
+def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str], **kwargs: Any) -> dict:
     """
     Transform a reference image guided by a prompt.
 
@@ -546,25 +546,45 @@ def image_to_image_task(self, job_id: str, reference_asset_id: str, **kwargs: An
         _set_status(session, job, "processing")
         log.info("job_processing", user_id=str(job.user_id))
 
-        # Download reference asset
-        stmt = select(Asset).where(Asset.id == reference_asset_id, Asset.user_id == job.user_id)
+        reference_ids = (
+            [reference_asset_ids]
+            if isinstance(reference_asset_ids, str)
+            else list(reference_asset_ids)
+        )
+        if not reference_ids:
+            raise ValueError("At least one reference asset is required")
+        if len(reference_ids) > 16:
+            raise ValueError("At most 16 reference assets are supported by gpt-image-2")
+
+        # Download reference assets
+        stmt = (
+            select(Asset)
+            .where(Asset.id.in_(reference_ids), Asset.user_id == job.user_id)
+        )
         result = session.execute(stmt)
-        asset = result.scalar_one_or_none()
-        if asset is None or not asset.public_url:
-            raise ValueError(f"Reference asset {reference_asset_id} not found or not accessible")
-        log.info("asset_downloading", asset_id=reference_asset_id, storage_key=asset.storage_key)
+        assets_by_id = {str(asset.id): asset for asset in result.scalars().all()}
+        missing = [asset_id for asset_id in reference_ids if asset_id not in assets_by_id]
+        if missing:
+            raise ValueError(f"Reference assets not found or not accessible: {missing}")
+        assets = [assets_by_id[asset_id] for asset_id in reference_ids]
+        if any(not asset.public_url for asset in assets):
+            raise ValueError("One or more reference assets are not uploaded")
 
-        ref_bytes = _download_asset_bytes(asset.storage_key, log)
-        log.info("asset_downloaded", asset_id=reference_asset_id, size_bytes=len(ref_bytes))
-
-        ref_path = Path(f"/tmp/ref_{job_id}.png")
-        ref_path.write_bytes(ref_bytes)
+        ref_paths: list[Path] = []
+        for index, asset in enumerate(assets):
+            log.info("asset_downloading", asset_id=str(asset.id), storage_key=asset.storage_key)
+            ref_bytes = _download_asset_bytes(asset.storage_key, log)
+            log.info("asset_downloaded", asset_id=str(asset.id), size_bytes=len(ref_bytes))
+            suffix = Path(asset.storage_key).suffix or ".png"
+            ref_path = Path(f"/tmp/ref_{job_id}_{index}{suffix}")
+            ref_path.write_bytes(ref_bytes)
+            ref_paths.append(ref_path)
 
         try:
             client = OpenAIImageClient()
             result_img: ImageResult = client.generate_image_to_image(
                 prompt=kwargs.get("prompt", job.prompt),
-                input_image_path=str(ref_path),
+                input_image_paths=[str(path) for path in ref_paths],
                 image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
                 quality=kwargs.get("quality", job.quality or "high"),
                 output_format=kwargs.get("output_format", job.output_format or "png"),
@@ -572,112 +592,9 @@ def image_to_image_task(self, job_id: str, reference_asset_id: str, **kwargs: An
                 reference_strength=kwargs.get("reference_strength", 0.75),
             )
         finally:
-            if ref_path.exists():
-                ref_path.unlink()
-
-        log.info(
-            "openai_completed",
-            images_count=len(result_img.images),
-            elapsed_ms=round(result_img.elapsed_ms, 1),
-            openai_request_id=result_img.request_id,
-        )
-        _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
-
-        assets = _upload_result_images(session, job, result_img, log)
-        log.info("results_uploaded", asset_count=len(assets))
-        _log_event(session, job_id, "results_uploaded", f"{len(assets)} assets created")
-
-        _set_status(
-            session, job, "succeeded",
-            openai_request_id=result_img.request_id,
-            openai_usage=result_img.usage,
-        )
-        _log_event(session, job_id, "job_succeeded", f"Job completed with {len(assets)} images")
-        log.info("task_succeeded", asset_ids=[str(a.id) for a in assets])
-
-        _commit(session)
-        return {
-            "job_id": job_id,
-            "status": "succeeded",
-            "asset_ids": [str(a.id) for a in assets],
-        }
-
-    except Exception as exc:
-        _commit(session, "rollback")
-        log.error(
-            "task_exception",
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-        )
-        raise
-
-
-@celery_app.task(
-    bind=True,
-    base=ImageTask,
-    name="app.workers.image_tasks.multi_image_fusion_task",
-    queue="image_generation",
-)
-def multi_image_fusion_task(self, job_id: str, reference_asset_ids: list[str], **kwargs: Any) -> dict:
-    """
-    Blend multiple reference images into new images guided by a prompt.
-
-    Expected kwargs: prompt, negative_prompt, aspect_ratio, image_size,
-                     quality, output_format, result_count
-    """
-    if not reference_asset_ids:
-        raise ValueError("multi_image_fusion requires at least 2 reference assets")
-
-    log = _task_logger(job_id)
-    log.info("task_started", task_type="multi_image_fusion", asset_count=len(reference_asset_ids))
-
-    session = _get_sync_session()
-    try:
-        job = _load_job(session, job_id)
-        if job is None:
-            log.error("job_not_found")
-            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
-        if _is_terminal(job):
-            log.info("job_already_terminal", status=job.status)
-            return {"job_id": job_id, "status": job.status}
-
-        _log_event(session, job_id, "worker_started", "multi_image_fusion task started")
-        _set_status(session, job, "processing")
-        log.info("job_processing", user_id=str(job.user_id))
-
-        # Download all reference assets
-        temp_paths: list[Path] = []
-        for i, asset_id in enumerate(reference_asset_ids):
-            stmt = select(Asset).where(Asset.id == asset_id, Asset.user_id == job.user_id)
-            result = session.execute(stmt)
-            asset = result.scalar_one_or_none()
-            if asset is None or not asset.public_url:
-                raise ValueError(f"Reference asset {asset_id} not found or not accessible")
-            ref_bytes = _download_asset_bytes(asset.storage_key, log)
-            temp_path = Path(f"/tmp/fusion_{job_id}_{i}.png")
-            temp_path.write_bytes(ref_bytes)
-            temp_paths.append(temp_path)
-            log.info(
-                "asset_downloaded",
-                index=i,
-                asset_id=asset_id,
-                size_bytes=len(ref_bytes),
-            )
-
-        try:
-            client = OpenAIImageClient()
-            result_img: ImageResult = client.generate_multi_image_fusion(
-                prompt=kwargs.get("prompt", job.prompt),
-                input_image_paths=[str(p) for p in temp_paths],
-                image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
-                quality=kwargs.get("quality", job.quality or "high"),
-                output_format=kwargs.get("output_format", job.output_format or "png"),
-                result_count=kwargs.get("result_count", job.result_count or 1),
-            )
-        finally:
-            for p in temp_paths:
-                if p.exists():
-                    p.unlink()
+            for ref_path in ref_paths:
+                if ref_path.exists():
+                    ref_path.unlink()
 
         log.info(
             "openai_completed",

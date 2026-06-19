@@ -68,9 +68,7 @@ def main() -> int:
         print(f"        cost = {body['data']['estimated_cost']} (expected 2)")
 
     status, body = curl("GET", "/v1/jobs/estimate-cost?type=multi_image_fusion&result_count=2&quality=high")
-    results["estimate_multi_high"] = check("GET /v1/jobs/estimate-cost (multi x2 high)", (status, body), 200)
-    if status == 200:
-        print(f"        cost = {body['data']['estimated_cost']} (expected 8)")
+    results["estimate_multi_disabled"] = check("GET /v1/jobs/estimate-cost (multi disabled)", (status, body), 400)
 
     status, body = curl(
         "POST",

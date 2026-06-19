@@ -195,6 +195,7 @@ async def verify_android_purchase(
 @router.post("/zpay/create-order")
 async def create_zpay_order(
     request: ZpayCreateOrderRequest,
+    http_request: Request,
     user_id: uuid.UUID = Depends(get_current_user_id),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
@@ -202,12 +203,26 @@ async def create_zpay_order(
         user_id=user_id,
         product_id=request.product_id,
         pay_type=request.pay_type,
+        payment_mode=request.payment_mode,
+        client_ip=_client_ip(http_request),
     )
     return success(ZpayCreateOrderResponse(
         order_id=str(result.order_id),
         out_trade_no=result.out_trade_no,
         pay_url=result.pay_url,
+        payment_mode=result.payment_mode,
+        qr_code_url=result.qr_code_url,
     ).model_dump())
+
+
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        return forwarded_for.split(",", 1)[0].strip()
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
+    return request.client.host if request.client else "127.0.0.1"
 
 
 @router.get("/orders/{order_id}")

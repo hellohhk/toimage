@@ -394,8 +394,224 @@ class TestTextToImage:
         assert create_kwargs["subscription_quota_used"] == 0
         assert create_kwargs["credits_used"] == 2
 
+    @patch("app.modules.jobs.service.JobRepository")
+    @patch("app.modules.jobs.service.AssetRepository")
+    @patch("app.modules.billing.service.BillingRepository")
+    @patch("app.modules.jobs.service.BillingService")
+    def test_text_to_image_saves_optional_prompt_blocks_metadata(
+        self,
+        mock_billing_svc_cls,
+        mock_billing_repo_cls,
+        mock_asset_repo_cls,
+        mock_job_repo_cls,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        prompt_blocks = {
+            "general": {"subject": "cat", "lighting": "soft light"},
+            "poster": {"background_only": True},
+        }
+        created_job = mock_job(
+            job_id=uuid.uuid4(),
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="queued",
+        )
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=1,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=1,
+            )
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc), \
+             patch("app.workers.image_tasks.text_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id="task-prompt-blocks")
+
+            response = client.post(
+                "/v1/jobs/text-to-image",
+                json={
+                    "prompt": "a cat poster",
+                    "prompt_blocks": prompt_blocks,
+                    "result_count": 1,
+                    "quality": "high",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        create_kwargs = mock_job_repo.create_job.call_args.kwargs
+        assert create_kwargs["metadata"]["prompt_blocks"] == prompt_blocks
+
+
+class TestImageToImage:
+    def _billing_service(self):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=1,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=1,
+            )
+        )
+        return mock_billing_svc
+
+    def test_image_to_image_accepts_up_to_four_references(self, client, auth_a, user_a_id):
+        asset_ids = [uuid.uuid4() for _ in range(4)]
+        job_id = uuid.uuid4()
+        task_id = "task-multi-ref"
+
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="image_to_image",
+            status="queued",
+            cost=1,
+            credits_used=1,
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=f"https://cdn.test/{asset_id}.png",
+                )
+                for asset_id in asset_ids
+            ]
+        )
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()), \
+             patch("app.workers.image_tasks.image_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/image-to-image",
+                json={
+                    "prompt": "combine these references",
+                    "reference_asset_ids": [str(asset_id) for asset_id in asset_ids],
+                    "result_count": 1,
+                    "quality": "standard",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        assert mock_job_repo.attach_asset_to_job.await_count == 4
+        create_kwargs = mock_job_repo.create_job.call_args.kwargs
+        assert create_kwargs["metadata"]["reference_asset_ids"] == [
+            str(asset_id) for asset_id in asset_ids
+        ]
+        mock_task.delay.assert_called_once()
+        assert mock_task.delay.call_args.args[1] == [str(asset_id) for asset_id in asset_ids]
+
+    def test_image_to_image_saves_optional_prompt_blocks_metadata(self, client, auth_a, user_a_id):
+        asset_id = uuid.uuid4()
+        prompt_blocks = {
+            "image_to_image": {
+                "edit_goal": "make it cinematic",
+                "keep_unchanged": "main subject",
+            }
+        }
+        created_job = mock_job(
+            job_id=uuid.uuid4(),
+            user_id=user_a_id,
+            job_type="image_to_image",
+            status="queued",
+            cost=1,
+            credits_used=1,
+        )
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(return_value=created_job)
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=f"https://cdn.test/{asset_id}.png",
+                )
+            ]
+        )
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()), \
+             patch("app.workers.image_tasks.image_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id="task-image-prompt-blocks")
+
+            response = client.post(
+                "/v1/jobs/image-to-image",
+                json={
+                    "prompt": "cinematic update",
+                    "prompt_blocks": prompt_blocks,
+                    "reference_asset_ids": [str(asset_id)],
+                    "result_count": 1,
+                    "quality": "standard",
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        create_kwargs = mock_job_repo.create_job.call_args.kwargs
+        assert create_kwargs["metadata"]["prompt_blocks"] == prompt_blocks
+        assert create_kwargs["metadata"]["reference_asset_ids"] == [str(asset_id)]
+
+    def test_image_to_image_rejects_more_than_four_references(self, client, auth_a):
+        response = client.post(
+            "/v1/jobs/image-to-image",
+            json={
+                "prompt": "too many references",
+                "reference_asset_ids": [str(uuid.uuid4()) for _ in range(5)],
+            },
+            headers=auth_a,
+        )
+
+        assert response.status_code == 422
+
 
 # ─── 6. Jobs — edit_image ───────────────────────────────────────────────────
+
+class TestMultiImageFusionDisabled:
+    def test_create_multi_image_fusion_returns_gone(self, client, auth_a):
+        response = client.post(
+            "/v1/jobs/multi-image-fusion",
+            json={
+                "reference_asset_ids": [str(uuid.uuid4()), str(uuid.uuid4())],
+                "prompt": "blend these images",
+            },
+            headers=auth_a,
+        )
+
+        assert response.status_code == 410
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "FEATURE_DISABLED"
+
 
 class TestEditImage:
     def _asset(self, asset_id, user_id, *, type_="original", mime_type="image/png", file_size=1024):
@@ -963,9 +1179,10 @@ class TestEstimateCost:
 
     def test_estimate_cost_multi_image_fusion(self, client):
         response = client.get("/v1/jobs/estimate-cost?type=multi_image_fusion&result_count=2&quality=high")
-        assert response.status_code == 200
+        assert response.status_code == 400
         data = response.json()
-        assert data["data"]["estimated_cost"] == 8  # 2 × 2 × 2
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_JOB_TYPE"
 
     def test_estimate_cost_invalid_type(self, client):
         response = client.get("/v1/jobs/estimate-cost?type=unknown_type")

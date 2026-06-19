@@ -26,12 +26,12 @@ class IapVerifyRequest {
   });
 
   Map<String, dynamic> toJson() => {
-    'store': store,
-    'product_id': productId,
-    'transaction_id': transactionId,
-    if (purchaseToken != null) 'purchase_token': purchaseToken,
-    if (transactionDate != null) 'transaction_date': transactionDate,
-  };
+        'store': store,
+        'product_id': productId,
+        'transaction_id': transactionId,
+        if (purchaseToken != null) 'purchase_token': purchaseToken,
+        if (transactionDate != null) 'transaction_date': transactionDate,
+      };
 }
 
 /// Payload returned from the backend after verification.
@@ -77,12 +77,14 @@ class PurchaseResult {
   final String? errorMessage;
   final String? transactionId;
   final Map<String, dynamic>? entitlements;
+  final ZpayOrder? zpayOrder;
 
   const PurchaseResult({
     required this.status,
     this.errorMessage,
     this.transactionId,
     this.entitlements,
+    this.zpayOrder,
   });
 
   bool get isSuccess => status == AppPurchaseStatus.success;
@@ -140,7 +142,8 @@ class BillingService {
   Future<List<StoreProduct>> loadProducts() async {
     if (ApiConstants.defaultPaymentPlatform == 'zpay') return [];
 
-    final ApiResult<List<CreditProduct>> result = await _billingRepo.getCreditProducts(
+    final ApiResult<List<CreditProduct>> result =
+        await _billingRepo.getCreditProducts(
       platform: ApiConstants.defaultPaymentPlatform,
     );
     if (result case ApiSuccess(data: final products)) {
@@ -149,25 +152,29 @@ class BillingService {
     return [];
   }
 
-  Future<List<StoreProduct>> _enrichWithStoreDetails(List<CreditProduct> products) async {
+  Future<List<StoreProduct>> _enrichWithStoreDetails(
+      List<CreditProduct> products) async {
     if (products.isEmpty) return [];
 
     final List<String> storeIds = products.map((p) => p.id).toList();
-    final List<ProductDetails> storeDetails = await _iap.queryProducts(storeIds);
+    final List<ProductDetails> storeDetails =
+        await _iap.queryProducts(storeIds);
 
     final enriched = products.map((CreditProduct p) {
-      final ProductDetails? found = storeDetails.cast<ProductDetails?>().firstWhere(
-        (ProductDetails? d) => d?.id == p.id,
-        orElse: () => null,
-      );
-      final ProductDetails detail = found ?? ProductDetails(
-        id: p.id,
-        title: p.name,
-        description: p.description,
-        price: p.priceLabel,
-        rawPrice: p.price,
-        currencyCode: 'USD',
-      );
+      final ProductDetails? found =
+          storeDetails.cast<ProductDetails?>().firstWhere(
+                (ProductDetails? d) => d?.id == p.id,
+                orElse: () => null,
+              );
+      final ProductDetails detail = found ??
+          ProductDetails(
+            id: p.id,
+            title: p.name,
+            description: p.description,
+            price: p.priceLabel,
+            rawPrice: p.price,
+            currencyCode: 'USD',
+          );
       return StoreProduct(backend: p, storeDetail: detail);
     }).toList();
 
@@ -178,7 +185,8 @@ class BillingService {
     return enriched;
   }
 
-  StoreProduct? getStoreProduct(String backendProductId) => _productMap[backendProductId];
+  StoreProduct? getStoreProduct(String backendProductId) =>
+      _productMap[backendProductId];
   bool get isAvailable => _iap.isAvailable;
 
   // ── Purchase ────────────────────────────────────────────────────────
@@ -186,7 +194,8 @@ class BillingService {
   /// Start a purchase flow. Awaits the full store → backend flow.
   Future<PurchaseResult> purchase(String backendProductId) async {
     if (ApiConstants.defaultPaymentPlatform == 'zpay') {
-      return purchaseWithZpay(backendProductId: backendProductId, payType: 'alipay');
+      return purchaseWithZpay(
+          backendProductId: backendProductId, payType: 'alipay');
     }
 
     if (_pendingCompleter != null) {
@@ -229,10 +238,12 @@ class BillingService {
   Future<PurchaseResult> purchaseWithZpay({
     required String backendProductId,
     required String payType,
+    String paymentMode = 'page',
   }) async {
     final orderResult = await _billingRepo.createZpayOrder(
       productId: backendProductId,
       payType: payType,
+      paymentMode: paymentMode,
     );
     if (orderResult case ApiError(error: final err)) {
       return PurchaseResult(
@@ -242,13 +253,22 @@ class BillingService {
     }
     if (orderResult is ApiSuccess<ZpayOrder>) {
       final order = orderResult.data;
+      if (order.paymentMode == 'api') {
+        return PurchaseResult(
+          status: AppPurchaseStatus.pending,
+          zpayOrder: order,
+          errorMessage: 'Scan the QR code to complete payment.',
+        );
+      }
       final uri = Uri.tryParse(order.payUrl);
       if (uri == null) {
-        return const PurchaseResult(status: AppPurchaseStatus.failed, errorMessage: '支付链接无效');
+        return const PurchaseResult(
+            status: AppPurchaseStatus.failed, errorMessage: '支付链接无效');
       }
       final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (!opened) {
-        return const PurchaseResult(status: AppPurchaseStatus.failed, errorMessage: '无法打开支付页面');
+        return const PurchaseResult(
+            status: AppPurchaseStatus.failed, errorMessage: '无法打开支付页面');
       }
       return _pollZpayOrder(order.orderId);
     }
@@ -297,7 +317,8 @@ class BillingService {
 
   void _onCompletedPurchase(PurchaseDetails purchase) {
     if (_pendingCompleter == null) {
-      debugPrint('[BillingService] No pending completer — background purchase.');
+      debugPrint(
+          '[BillingService] No pending completer — background purchase.');
       _verifyWithBackend(purchase, source: 'background');
       return;
     }
@@ -392,7 +413,8 @@ class BillingService {
     // Retryable: leave unacknowledged so the store re-delivers it.
     if (errorCode != 'RETRY_LATER') {
       // Non-retryable: just log — don't call completePurchase to allow retry.
-      debugPrint('[BillingService] Non-retryable error $errorCode — not completing.');
+      debugPrint(
+          '[BillingService] Non-retryable error $errorCode — not completing.');
     }
 
     return PurchaseResult(

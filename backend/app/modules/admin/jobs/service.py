@@ -455,7 +455,6 @@ class AdminJobService:
         from app.workers.image_tasks import (
             edit_image_task,
             image_to_image_task,
-            multi_image_fusion_task,
             text_to_image_task,
         )
 
@@ -475,17 +474,26 @@ class AdminJobService:
             return text_to_image_task.delay(str(job.id), **payload).id
 
         if job.type == "image_to_image":
-            reference_asset = self._first_asset_id(original_assets, {"reference"})
-            if reference_asset is None:
+            reference_assets = [
+                item.asset_id
+                for item in sorted(original_assets, key=lambda asset: asset.sort_order)
+                if item.role == "reference"
+            ]
+            if not reference_assets:
                 raise AppException(ADMIN_JOB_RETRY_FAILED, "Missing reference asset", status.HTTP_400_BAD_REQUEST)
             payload["reference_strength"] = metadata.get("reference_strength", 0.75)
-            return image_to_image_task.delay(str(job.id), str(reference_asset), **payload).id
+            return image_to_image_task.delay(
+                str(job.id),
+                [str(asset_id) for asset_id in reference_assets],
+                **payload,
+            ).id
 
         if job.type == "multi_image_fusion":
-            reference_assets = [str(item.asset_id) for item in sorted(original_assets, key=lambda item: item.sort_order) if item.role == "input"]
-            if not reference_assets:
-                raise AppException(ADMIN_JOB_RETRY_FAILED, "Missing input assets", status.HTTP_400_BAD_REQUEST)
-            return multi_image_fusion_task.delay(str(job.id), reference_assets, **payload).id
+            raise AppException(
+                ADMIN_JOB_RETRY_FAILED,
+                "Multi-image fusion is no longer available.",
+                status.HTTP_410_GONE,
+            )
 
         if job.type == "edit_image":
             original_asset = self._first_asset_id(original_assets, INPUT_IMAGE_ROLES)

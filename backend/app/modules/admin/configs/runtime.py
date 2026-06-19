@@ -73,6 +73,7 @@ def load_zpay_runtime_config() -> ZpayInternalConfig | None:
         return ZpayInternalConfig(
             enabled=bool(value.get("enabled", False)),
             gateway_url=str(value.get("gateway_url", "https://zpayz.cn")),
+            site_name=str(value.get("site_name", "SuiXin Image")),
             pid=str(value.get("pid", "")),
             key=decrypt_config_value(key_ciphertext) if key_ciphertext else "",
             sign_type=str(value.get("sign_type", "MD5")),

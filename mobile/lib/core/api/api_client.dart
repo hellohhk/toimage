@@ -11,6 +11,7 @@ class ApiClient {
   static final ApiClient instance = ApiClient._();
 
   late final Dio _dio = _buildDio();
+  late final Dio _downloadDio = _buildDownloadDio();
 
   Dio get dio => _dio;
 
@@ -38,6 +39,21 @@ class ApiClient {
       ));
     }
 
+    return dio;
+  }
+
+  static Dio _buildDownloadDio() {
+    final dio = Dio(BaseOptions(
+      baseUrl: ApiConstants.baseUrl,
+      connectTimeout: const Duration(milliseconds: ApiConstants.connectTimeout),
+      receiveTimeout: const Duration(milliseconds: ApiConstants.receiveTimeout),
+      headers: const {
+        'Accept': 'image/*,*/*',
+      },
+      responseType: ResponseType.bytes,
+    ));
+
+    dio.interceptors.add(AuthInterceptor());
     return dio;
   }
 
@@ -97,6 +113,21 @@ class ApiClient {
     } on DioException catch (e) {
       return _handleDioError(e, fromJson);
     }
+  }
+
+  Future<Response<List<int>>> downloadBytes(
+    String path, {
+    Map<String, dynamic>? queryParameters,
+    bool skipAuth = false,
+  }) {
+    return _downloadDio.get<List<int>>(
+      path,
+      queryParameters: queryParameters,
+      options: Options(
+        responseType: ResponseType.bytes,
+        extra: {'skipAuth': skipAuth},
+      ),
+    );
   }
 
   // ── Response parsing ────────────────────────────────────────────────────

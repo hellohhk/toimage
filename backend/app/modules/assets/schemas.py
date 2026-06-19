@@ -67,6 +67,18 @@ class ConfirmUploadResponse(BaseModel):
     file_size: int | None = None
 
 
+class DirectUploadResponse(BaseModel):
+    """POST /v1/assets/upload response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: UUID
+    public_url: str
+    width: int | None = None
+    height: int | None = None
+    file_size: int | None = None
+
+
 class AssetResponse(BaseModel):
     """GET /v1/assets/{asset_id} response."""
 

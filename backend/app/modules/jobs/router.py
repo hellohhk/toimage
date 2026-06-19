@@ -8,13 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_session
 from app.modules.auth.dependencies import get_current_user_id
-from app.core.exceptions import AppException, JOB_NOT_FOUND, INSUFFICIENT_CREDITS
+from app.core.exceptions import AppException, FEATURE_DISABLED, JOB_NOT_FOUND, INSUFFICIENT_CREDITS
 from app.core.responses import success
 from app.modules.jobs.service import JobService, calculate_job_cost
 from app.modules.jobs.schemas import (
     TextToImageRequest,
     ImageToImageRequest,
-    MultiImageFusionRequest,
     EditImageRequest,
     JobResponse,
     JobAssetResponse,
@@ -143,25 +142,15 @@ async def create_image_to_image(
 
 @router.post("/multi-image-fusion", status_code=status.HTTP_201_CREATED)
 async def create_multi_image_fusion(
-    request: MultiImageFusionRequest,
     user_id: uuid.UUID = Depends(get_current_user_id),
-    session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """Create a multi-image-fusion job.
-
-    Requires 2–4 reference image assets, all owned by the user.
-    """
-    svc = JobService(session)
-    try:
-        job, task_id = await svc.create_multi_image_fusion(user_id, request)
-    except ValueError as e:
-        raise AppException("VALIDATION_ERROR", str(e), status.HTTP_400_BAD_REQUEST)
-    except AppException as e:
-        if e.code == INSUFFICIENT_CREDITS:
-            raise
-        raise
-    return _job_response(job, task_id)
-
+    """Multi-image fusion is retired; keep the route for old clients."""
+    _ = user_id
+    raise AppException(
+        FEATURE_DISABLED,
+        "Multi-image fusion is no longer available.",
+        status.HTTP_410_GONE,
+    )
 
 @router.post("/edit-image", status_code=status.HTTP_201_CREATED)
 async def create_edit_image(

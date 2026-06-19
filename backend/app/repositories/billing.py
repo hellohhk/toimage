@@ -17,6 +17,12 @@ from app.modules.billing.models import (
 from app.modules.payments.models import Payment
 
 
+def _compatible_product_platforms(platform: str) -> list[str]:
+    if platform == "zpay":
+        return ["zpay", "web"]
+    return [platform]
+
+
 class BillingRepository:
     """All billing-related operations; not derived from BaseRepository since it
     manages multiple models in a cohesive unit."""
@@ -284,15 +290,17 @@ class BillingRepository:
         self, platform: str, product_id: str
     ) -> Product | None:
         """Find an active product by platform and product_id."""
+        platforms = _compatible_product_platforms(platform)
         stmt = select(Product).where(
             and_(
-                Product.platform == platform,
+                Product.platform.in_(platforms),
                 Product.product_id == product_id,
                 Product.active == True,
             )
         )
+        stmt = stmt.order_by(Product.platform == platform).order_by(Product.created_at.desc())
         result = await self._session.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     async def list_products(
         self, platform: str | None = None
@@ -300,7 +308,7 @@ class BillingRepository:
         """List active products, optionally filtered by platform."""
         stmt = select(Product).where(Product.active == True)
         if platform is not None:
-            stmt = stmt.where(Product.platform == platform)
+            stmt = stmt.where(Product.platform.in_(_compatible_product_platforms(platform)))
         stmt = stmt.order_by(Product.price_cents.asc().nulls_last())
         result = await self._session.execute(stmt)
         return list(result.scalars().all())

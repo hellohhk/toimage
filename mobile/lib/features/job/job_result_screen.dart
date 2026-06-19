@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api/api_result.dart';
+import '../../core/constants/api_constants.dart';
 import '../../core/models/job_model.dart';
 import '../../core/services/image_save/image_save_service.dart';
 import '../../core/theme/app_theme.dart';
+import '../../shared/widgets/app_network_image.dart';
 import '../../shared/widgets/common_widgets.dart';
 import 'job_polling_controller.dart';
 
@@ -27,8 +29,6 @@ class JobResultScreen extends ConsumerStatefulWidget {
 }
 
 class _JobResultScreenState extends ConsumerState<JobResultScreen> {
-  String? _lastPrecachedJobId;
-
   @override
   void initState() {
     super.initState();
@@ -43,7 +43,6 @@ class _JobResultScreenState extends ConsumerState<JobResultScreen> {
   Widget build(BuildContext context) {
     final pollingState = ref.watch(jobPollingProvider);
     final job = pollingState.job;
-    _precacheOutputsWhenReady(pollingState);
 
     return Scaffold(
       appBar: AppBar(
@@ -98,22 +97,6 @@ class _JobResultScreenState extends ConsumerState<JobResultScreen> {
     } else {
       controller.createAndPoll(createJob: widget.createJob);
     }
-  }
-
-  void _precacheOutputsWhenReady(JobPollingState pollingState) {
-    final job = pollingState.job;
-    if (pollingState.phase != JobPollingPhase.succeeded || job == null) return;
-    if (_lastPrecachedJobId == job.id) return;
-    _lastPrecachedJobId = job.id;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      for (final asset in job.outputAssets) {
-        final url = asset.publicUrl;
-        if (url != null && url.trim().isNotEmpty) {
-          precacheImage(NetworkImage(url), context);
-        }
-      }
-    });
   }
 
   void _shareResult(JobModel? job) {
@@ -514,7 +497,7 @@ class _OutputImageCard extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             if (url != null)
-              Image.network(
+              AppNetworkImage(
                 url,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
@@ -595,7 +578,7 @@ class _OutputImageCard extends StatelessWidget {
           children: [
             Center(
               child: InteractiveViewer(
-                child: Image.network(
+                child: AppNetworkImage(
                   url,
                   fit: BoxFit.contain,
                   gaplessPlayback: true,
@@ -690,6 +673,7 @@ class _ActionButtonsState extends State<_ActionButtons> {
         url: asset.publicUrl!,
         assetId: asset.assetId,
         index: i,
+        downloadPath: ApiConstants.assetDownload(asset.assetId),
       );
       if (result.success) {
         savedCount += 1;

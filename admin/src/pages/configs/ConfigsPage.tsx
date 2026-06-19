@@ -528,6 +528,7 @@ function ZpayConfigPanel() {
       await configsService.updateZpay({
         enabled: values.enabled,
         gateway_url: values.gateway_url,
+        site_name: values.site_name,
         pid: values.pid,
         key: values.key?.trim() || undefined,
         sign_type: values.sign_type,
@@ -563,6 +564,9 @@ function ZpayConfigPanel() {
       </Form.Item>
       <Form.Item label="Gateway URL" name="gateway_url" rules={[{ required: true, message: '请输入 Zpay 网关地址' }]}>
         <Input placeholder="https://zpayz.cn" />
+      </Form.Item>
+      <Form.Item label="Site Name" name="site_name" rules={[{ required: true, message: '请输入站点名称' }]}>
+        <Input placeholder="SuiXin Image" />
       </Form.Item>
       <Space size={16} wrap className="full-width">
         <Form.Item label="PID" name="pid" rules={[{ required: true, message: '请输入商户 PID' }]}>

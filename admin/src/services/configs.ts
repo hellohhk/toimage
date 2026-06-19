@@ -91,6 +91,7 @@ export interface ImageModelConfigUpdatePayload {
 export interface ZpayConfigPayload {
   enabled: boolean;
   gateway_url: string;
+  site_name: string;
   pid: string;
   key_configured: boolean;
   key_masked: string;
@@ -106,6 +107,7 @@ export interface ZpayConfigPayload {
 export interface ZpayConfigUpdatePayload {
   enabled: boolean;
   gateway_url: string;
+  site_name: string;
   pid: string;
   key?: string | null;
   sign_type: string;

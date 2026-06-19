@@ -30,7 +30,6 @@ celery_app.conf.update(
 celery_app.conf.task_routes = {
     "app.workers.image_tasks.text_to_image_task": {"queue": "image_generation"},
     "app.workers.image_tasks.image_to_image_task": {"queue": "image_generation"},
-    "app.workers.image_tasks.multi_image_fusion_task": {"queue": "image_generation"},
     "app.workers.image_tasks.edit_image_task": {"queue": "image_generation"},
 }
 
