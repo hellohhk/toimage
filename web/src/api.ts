@@ -2,9 +2,11 @@ import type {
   AuthSession,
   BillingOrderStatus,
   Entitlements,
+  FeatureCreditConfig,
   JobModel,
   JobsListResponse,
   ProductsResponse,
+  RedeemCodeResult,
   TransactionsResponse,
   UploadResponse,
   UserProfile,
@@ -189,6 +191,9 @@ export const api = {
   entitlements() {
     return request<Entitlements>('/me/entitlements');
   },
+  featureCreditConfigs() {
+    return request<FeatureCreditConfig[]>('/feature-credit-configs');
+  },
   listJobs(params: { type_filter?: string; status_filter?: string; limit?: number; offset?: number } = {}) {
     const query = new URLSearchParams();
     Object.entries(params).forEach(([key, value]) => {
@@ -213,6 +218,12 @@ export const api = {
   },
   createEditImageJob(data: Record<string, unknown>) {
     return request<JobModel>('/jobs/edit-image', {
+      method: 'POST',
+      body: data,
+    });
+  },
+  createOldPhotoRestoreJob(data: Record<string, unknown>) {
+    return request<JobModel>('/jobs/old-photo-restore', {
       method: 'POST',
       body: data,
     });
@@ -242,6 +253,12 @@ export const api = {
   },
   getOrder(orderId: string) {
     return request<BillingOrderStatus>(`/billing/orders/${orderId}`);
+  },
+  redeemCode(code: string) {
+    return request<RedeemCodeResult>('/redeem-codes/redeem', {
+      method: 'POST',
+      body: { code },
+    });
   },
   async downloadAsset(assetId: string): Promise<Blob> {
     const token = authStorage.getAccessToken();

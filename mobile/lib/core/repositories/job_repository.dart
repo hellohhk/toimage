@@ -18,6 +18,7 @@ class JobRepository {
     required String prompt,
     String? negativePrompt,
     String? style,
+    String? featureKey,
     String aspectRatio = '1:1',
     String imageSize = '1024x1024',
     String quality = 'high',
@@ -30,6 +31,7 @@ class JobRepository {
         'prompt': prompt,
         if (negativePrompt != null) 'negative_prompt': negativePrompt,
         if (style != null) 'style_preset': style,
+        if (featureKey != null) 'feature_key': featureKey,
         'aspect_ratio': aspectRatio,
         'image_size': imageSize,
         'quality': quality,
@@ -47,6 +49,7 @@ class JobRepository {
     required String prompt,
     String? negativePrompt,
     String? style,
+    String? featureKey,
     double strength = 0.75,
     String aspectRatio = '1:1',
     String imageSize = '1024x1024',
@@ -63,6 +66,7 @@ class JobRepository {
         'prompt': prompt,
         if (negativePrompt != null) 'negative_prompt': negativePrompt,
         if (style != null) 'style_preset': style,
+        if (featureKey != null) 'feature_key': featureKey,
         'reference_strength': strength,
         'aspect_ratio': aspectRatio,
         'image_size': imageSize,
@@ -74,15 +78,35 @@ class JobRepository {
     );
   }
 
+  /// Creates an old-photo restoration job with the backend default prompt.
+  Future<ApiResult<JobModel>> createOldPhotoRestoreJob({
+    required String imageAssetId,
+    String imageSize = '1024x1024',
+    String quality = 'high',
+  }) async {
+    return ApiClient.instance.post<JobModel>(
+      ApiConstants.oldPhotoRestore,
+      data: {
+        'image_asset_id': imageAssetId,
+        'image_size': imageSize,
+        'quality': quality,
+        'result_count': 1,
+      },
+      fromJson: (data) => JobModel.fromJson(data as Map<String, dynamic>),
+    );
+  }
+
   /// Creates an image editing job.
   Future<ApiResult<JobModel>> createEditImageJob({
     required String inputAssetId,
     required String prompt,
     required String maskAssetId,
     String? negativePrompt,
+    String? featureKey,
     String imageSize = 'auto',
     String quality = 'high',
     int resultCount = 1,
+    Map<String, dynamic>? promptBlocks,
   }) async {
     return ApiClient.instance.post<JobModel>(
       ApiConstants.editImage,
@@ -91,6 +115,8 @@ class JobRepository {
         'mask_asset_id': maskAssetId,
         'prompt': prompt,
         if (negativePrompt != null) 'negative_prompt': negativePrompt,
+        if (featureKey != null) 'feature_key': featureKey,
+        if (promptBlocks != null) 'prompt_blocks': promptBlocks,
         'size': imageSize,
         'quality': quality,
         'result_count': resultCount,

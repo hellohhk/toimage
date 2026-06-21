@@ -53,6 +53,9 @@ class CreditTransactionResponse(BaseModel):
     description: str | None
     related_job_id: str | None
     related_payment_id: str | None
+    related_redeem_code_id: str | None = None
+    feature_key: str | None = None
+    credit_cost: int | None = None
     created_at: datetime
 
 

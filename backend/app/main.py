@@ -18,6 +18,8 @@ from app.modules.assets.router import router as assets_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.billing.router import router as billing_router
 from app.modules.dashboard.router import router as dashboard_router
+from app.modules.feature_credit_router import router as feature_credit_router
+from app.modules.redeem_codes.router import router as redeem_codes_router
 from app.modules.admin.router import router as admin_router
 
 
@@ -63,6 +65,8 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router)
     app.include_router(billing_router)
     app.include_router(dashboard_router)
+    app.include_router(feature_credit_router)
+    app.include_router(redeem_codes_router)
     app.include_router(admin_router)
 
     # ── Demo endpoints used by smoke tests ─────────────────────────────────────

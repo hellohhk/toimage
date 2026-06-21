@@ -6,7 +6,12 @@ from app.core.exceptions import AppException
 from app.modules.admin.auth.service import create_admin_jwt
 from app.modules.admin.models import AdminUser
 from app.modules.admin.products.schemas import AdminProductCreateRequest, AdminProductUpdateRequest
-from app.modules.admin.products.service import PRODUCT_DUPLICATE, PRODUCT_INVALID_GRANT, AdminProductService
+from app.modules.admin.products.service import (
+    PRODUCT_DUPLICATE,
+    PRODUCT_IN_USE,
+    PRODUCT_INVALID_GRANT,
+    AdminProductService,
+)
 
 
 def mock_admin(admin_id: uuid.UUID | None = None, permissions: list[str] | None = None) -> AdminUser:
@@ -170,6 +175,68 @@ class TestAdminProductsAPI:
         assert response.status_code == 200, response.json()
         assert mock_disable_product.call_args.kwargs["product_id"] == product_id
 
+    @patch("app.modules.admin.dependencies.get_admin_permissions")
+    @patch("app.modules.admin.dependencies._load_admin")
+    @patch("app.modules.admin.products.service.AdminProductService.delete_product")
+    def test_delete_product_uses_delete_permission(
+        self,
+        mock_delete_product,
+        mock_load_admin,
+        mock_get_permissions,
+        client,
+    ):
+        admin = mock_admin(permissions=["products:delete"])
+        product_id = uuid.uuid4()
+        mock_load_admin.return_value = admin
+        mock_get_permissions.return_value = {"products:delete"}
+        mock_delete_product.return_value = MagicMock(
+            model_dump=lambda: {
+                "product": {
+                    "id": str(product_id),
+                    "platform": "android",
+                    "product_id": "credits_100",
+                    "name": "100 credits",
+                    "product_type": "credit_pack",
+                    "credits": 100,
+                    "monthly_quota": 0,
+                    "price_cents": 999,
+                    "currency": "USD",
+                    "active": True,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            }
+        )
+        token = create_admin_jwt(admin)
+
+        response = client.delete(
+            f"/v1/admin/products/{product_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200, response.json()
+        assert mock_delete_product.call_args.kwargs["product_id"] == product_id
+
+    @patch("app.modules.admin.dependencies.get_admin_permissions")
+    @patch("app.modules.admin.dependencies._load_admin")
+    def test_delete_product_without_permission_is_forbidden(
+        self,
+        mock_load_admin,
+        mock_get_permissions,
+        client,
+    ):
+        admin = mock_admin(permissions=["products:update"])
+        product_id = uuid.uuid4()
+        mock_load_admin.return_value = admin
+        mock_get_permissions.return_value = {"products:update"}
+        token = create_admin_jwt(admin)
+
+        response = client.delete(
+            f"/v1/admin/products/{product_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 403
+
 
 class TestAdminProductService:
     async def test_create_product_rejects_duplicate_platform_product_id(self):
@@ -223,6 +290,58 @@ class TestAdminProductService:
         assert response.product.active is False
         mock_log.assert_awaited_once()
         assert mock_log.call_args.kwargs["action"] == "product.disable"
+
+    async def test_delete_product_removes_unused_product_and_writes_audit(self):
+        session = AsyncMock()
+        session.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
+        product = mock_product()
+        service = AdminProductService(session)
+        service._get_product_or_404 = AsyncMock(return_value=product)
+        admin = mock_admin()
+
+        with patch("app.modules.admin.products.service.AdminAuditService.log_action", new_callable=AsyncMock) as mock_log:
+            response = await service.delete_product(product_id=product.id, admin=admin, request=None)
+
+        session.delete.assert_awaited_once_with(product)
+        session.flush.assert_awaited()
+        assert response.product.id == str(product.id)
+        mock_log.assert_awaited_once()
+        assert mock_log.call_args.kwargs["action"] == "product.delete"
+
+    async def test_delete_product_rejects_payment_history(self):
+        session = AsyncMock()
+        session.execute.return_value = MagicMock(scalar_one_or_none=lambda: uuid.uuid4())
+        product = mock_product(platform="zpay", product_id="credit_100")
+        service = AdminProductService(session)
+        service._get_product_or_404 = AsyncMock(return_value=product)
+        admin = mock_admin()
+
+        try:
+            await service.delete_product(product_id=product.id, admin=admin, request=None)
+            assert False, "expected product in use error"
+        except AppException as exc:
+            assert exc.code == PRODUCT_IN_USE
+            assert exc.status_code == 409
+        session.delete.assert_not_called()
+
+    async def test_delete_product_rejects_subscription_history(self):
+        session = AsyncMock()
+        session.execute.side_effect = [
+            MagicMock(scalar_one_or_none=lambda: None),
+            MagicMock(scalar_one_or_none=lambda: uuid.uuid4()),
+        ]
+        product = mock_product(platform="zpay", product_id="subscription_month")
+        service = AdminProductService(session)
+        service._get_product_or_404 = AsyncMock(return_value=product)
+        admin = mock_admin()
+
+        try:
+            await service.delete_product(product_id=product.id, admin=admin, request=None)
+            assert False, "expected product in use error"
+        except AppException as exc:
+            assert exc.code == PRODUCT_IN_USE
+            assert exc.status_code == 409
+        session.delete.assert_not_called()
 
     def test_create_request_requires_credit_pack_credits(self):
         try:

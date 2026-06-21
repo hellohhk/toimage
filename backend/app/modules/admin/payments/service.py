@@ -446,6 +446,8 @@ class AdminPaymentService:
             balance_after=transaction.balance_after,
             related_job_id=str(transaction.related_job_id) if transaction.related_job_id else None,
             related_payment_id=str(transaction.related_payment_id) if transaction.related_payment_id else None,
+            feature_key=transaction.feature_key,
+            credit_cost=transaction.credit_cost,
             description=transaction.description,
             created_at=transaction.created_at.isoformat(),
         )

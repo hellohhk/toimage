@@ -63,6 +63,9 @@ class CreditTransaction(Base):
     balance_after: Mapped[int] = mapped_column(Integer, nullable=False)
     related_job_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     related_payment_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    related_redeem_code_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    feature_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credit_cost: Mapped[int | None] = mapped_column(Integer, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -73,6 +76,8 @@ class CreditTransaction(Base):
         SA_Index("idx_credit_transactions_user_id", "user_id"),
         SA_Index("idx_credit_transactions_related_job_id", "related_job_id"),
         SA_Index("idx_credit_transactions_related_payment_id", "related_payment_id"),
+        SA_Index("idx_credit_transactions_related_redeem_code_id", "related_redeem_code_id"),
+        SA_Index("idx_credit_transactions_feature_key", "feature_key"),
         SA_Index("idx_credit_transactions_idempotency_key", "type", "idempotency_key", unique=True),
     )
 

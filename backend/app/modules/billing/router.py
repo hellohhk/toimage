@@ -114,6 +114,9 @@ async def list_credit_transactions(
             description=tx.description,
             related_job_id=str(tx.related_job_id) if tx.related_job_id else None,
             related_payment_id=str(tx.related_payment_id) if tx.related_payment_id else None,
+            related_redeem_code_id=str(tx.related_redeem_code_id) if tx.related_redeem_code_id else None,
+            feature_key=tx.feature_key,
+            credit_cost=tx.credit_cost,
             created_at=tx.created_at,
         ).model_dump()
         for tx in transactions

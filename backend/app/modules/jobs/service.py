@@ -27,21 +27,33 @@ from app.modules.jobs.image_validation import (
 from app.modules.jobs.schemas import (
     TextToImageRequest,
     ImageToImageRequest,
+    OldPhotoRestoreRequest,
     EditImageRequest,
 )
-from app.modules.billing.service import BillingService, calculate_job_cost
+from app.modules.billing.models import CreditTransaction
+from app.modules.billing.service import BillingService, resolve_billing_feature_key
 from app.repositories.jobs import JobRepository
 from app.repositories.assets import AssetRepository
 from app.utils.r2_storage import r2_storage
+
+JOB_DISPATCH_FAILED = "JOB_DISPATCH_FAILED"
 
 
 class JobService:
     """Orchestrates job creation, billing, asset validation, and Celery dispatch."""
 
+    OLD_PHOTO_RESTORE_PROMPT = (
+        "请对上传的老照片进行高清修复与自然彩色化处理。保持人物身份、五官特征、年龄感、表情、姿势、服装、构图和背景内容不变，"
+        "不要重新创作或改变主体。修复模糊、噪点、颗粒、划痕、折痕、污渍、破损、褪色、曝光不均和扫描痕迹，"
+        "提升清晰度、细节层次与画面质感。对黑白或褪色照片进行真实、柔和、符合年代感的自然上色，"
+        "增强面部细节、衣物纹理和背景层次，使照片呈现为高清、自然、真实、忠于原貌的彩色老照片修复效果。"
+    )
+
     VALID_JOB_TYPES = frozenset({
         "text_to_image",
         "image_to_image",
         "edit_image",
+        "old_photo_restore",
     })
 
     def __init__(self, session: AsyncSession) -> None:
@@ -110,10 +122,11 @@ class JobService:
             "text_to_image": text_to_image_task,
             "image_to_image": image_to_image_task,
             "edit_image": edit_image_task,
+            "old_photo_restore": image_to_image_task,
         }
         task = task_map[task_name]
         job_id = payload.pop("job_id")
-        if task_name == "image_to_image":
+        if task_name in {"image_to_image", "old_photo_restore"}:
             reference_asset_ids = payload.pop("reference_asset_ids", None)
             if reference_asset_ids is None:
                 reference_asset_ids = [payload.pop("reference_asset_id")]
@@ -125,6 +138,35 @@ class JobService:
         else:
             celery_result = task.delay(job_id, **payload)
         return celery_result.id
+
+    async def _dispatch_and_mark_queued(
+        self,
+        *,
+        job: Job,
+        user_id: uuid.UUID,
+        task_name: str,
+        payload: dict,
+        event_payload: dict | None = None,
+    ) -> str:
+        try:
+            task_id = self._dispatch_task(job, task_name, payload)
+        except Exception as exc:
+            raise AppException(
+                JOB_DISPATCH_FAILED,
+                "任务派发失败，未扣除积分，请稍后重试",
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        await self._job_repo.update_status(
+            job_id=job.id, user_id=user_id, status="queued",
+        )
+        await self._job_repo.log_event(
+            job.id,
+            "job_dispatched",
+            message=f"Celery task {task_id} enqueued",
+            payload={"celery_task_id": task_id, **(event_payload or {})},
+        )
+        return task_id
 
     async def _ensure_user_not_banned(self, user_id: uuid.UUID) -> None:
         from datetime import datetime, timezone
@@ -180,22 +222,19 @@ class JobService:
         result_count: int,
         quality: str,
         extra_job_kwargs: dict,
+        feature_key_override: str | None = None,
     ) -> tuple[Job, bool]:
         """Deduct billing and create the job record. Returns (job, was_billed)."""
         await self._ensure_user_not_banned(user_id)
+        feature_key = resolve_billing_feature_key(job_type, feature_key_override)
 
-        cost = calculate_job_cost(job_type, result_count, quality)
-        subscription_quota_used = 0
-        credits_used = 0
-        billed = False
-
-        if cost > 0:
-            result = await self._billing.check_and_consume_for_job(
-                user_id, job_type, result_count, quality,
-            )
-            subscription_quota_used = result.subscription_quota_used
-            credits_used = result.credits_used
-            billed = True
+        result = await self._billing.check_and_consume_for_job(
+            user_id, job_type, result_count, quality, feature_key,
+        )
+        cost = result.total_cost
+        subscription_quota_used = result.subscription_quota_used
+        credits_used = result.credits_used
+        billed = cost > 0
 
         job = await self._job_repo.create_job(
             user_id=user_id,
@@ -207,6 +246,11 @@ class JobService:
             credits_used=credits_used,
             **extra_job_kwargs,
         )
+        if result.credit_transaction_id is not None:
+            transaction = await self._session.get(CreditTransaction, result.credit_transaction_id)
+            if transaction is not None:
+                transaction.related_job_id = job.id
+                await self._session.flush()
         return job, billed
 
     def _merge_prompt_blocks_metadata(
@@ -232,6 +276,10 @@ class JobService:
         Returns (job, celery_task_id).
         Raises ValueError on validation error, AppException on insufficient credits.
         """
+        metadata = {"feature_key": resolve_billing_feature_key("text_to_image", request.feature_key)}
+        if request.style_preset:
+            metadata["style_preset"] = request.style_preset
+
         job, was_billed = await self._create_job_with_billing(
             user_id=user_id,
             job_type="text_to_image",
@@ -243,11 +291,9 @@ class JobService:
                 "aspect_ratio": request.aspect_ratio,
                 "image_size": request.image_size,
                 "output_format": request.output_format,
-                "metadata": self._merge_prompt_blocks_metadata(
-                    {"style_preset": request.style_preset} if request.style_preset else None,
-                    request.prompt_blocks,
-                ),
+                "metadata": self._merge_prompt_blocks_metadata(metadata, request.prompt_blocks),
             },
+            feature_key_override=request.feature_key,
         )
 
         payload = {
@@ -262,15 +308,11 @@ class JobService:
             "result_count": request.result_count,
             "style_preset": request.style_preset,
         }
-        task_id = self._dispatch_task(job, "text_to_image", payload)
-
-        await self._job_repo.update_status(
-            job_id=job.id, user_id=user_id, status="queued",
-        )
-        await self._job_repo.log_event(
-            job.id, "job_dispatched",
-            message=f"Celery task {task_id} enqueued",
-            payload={"celery_task_id": task_id},
+        task_id = await self._dispatch_and_mark_queued(
+            job=job,
+            user_id=user_id,
+            task_name="text_to_image",
+            payload=payload,
         )
         return job, task_id
 
@@ -300,12 +342,17 @@ class JobService:
                 "output_format": request.output_format,
                 "metadata": self._merge_prompt_blocks_metadata(
                     {
+                        "feature_key": resolve_billing_feature_key(
+                            "image_to_image",
+                            request.feature_key,
+                        ),
                         "reference_strength": request.reference_strength,
                         "reference_asset_ids": [str(asset_id) for asset_id in reference_asset_ids],
                     },
                     request.prompt_blocks,
                 ),
             },
+            feature_key_override=request.feature_key,
         )
 
         for index, asset_id in enumerate(reference_asset_ids):
@@ -329,17 +376,91 @@ class JobService:
             "result_count": request.result_count,
             "reference_strength": request.reference_strength,
         }
-        task_id = self._dispatch_task(job, "image_to_image", payload)
-
-        await self._job_repo.update_status(
-            job_id=job.id, user_id=user_id, status="queued",
-        )
-        await self._job_repo.log_event(
-            job.id, "job_dispatched",
-            message=f"Celery task {task_id} enqueued",
-            payload={
-                "celery_task_id": task_id,
+        task_id = await self._dispatch_and_mark_queued(
+            job=job,
+            user_id=user_id,
+            task_name="image_to_image",
+            payload=payload,
+            event_payload={
                 "reference_asset_ids": [str(asset_id) for asset_id in reference_asset_ids],
+            },
+        )
+        return job, task_id
+
+    # ── Old-photo restore ─────────────────────────────────────────────────
+
+    async def create_old_photo_restore(
+        self,
+        user_id: uuid.UUID,
+        request: OldPhotoRestoreRequest,
+    ) -> tuple[Job, str]:
+        """Create an old-photo restoration job using a fixed backend prompt."""
+        assets_by_id = await self._get_owned_assets_by_id(
+            user_id,
+            [request.image_asset_id],
+            "old_photo",
+        )
+        source_asset = assets_by_id[request.image_asset_id]
+        if not source_asset.public_url:
+            raise ValueError(f"Old photo asset {request.image_asset_id} is not uploaded")
+
+        prompt = self.OLD_PHOTO_RESTORE_PROMPT
+        metadata = {
+            "feature_key": "old_photo_restore",
+            "feature_name": "老照片修复",
+            "image_asset_id": str(request.image_asset_id),
+            "reference_asset_ids": [str(request.image_asset_id)],
+            "default_prompt_injected": True,
+            "restore_mode": "old_photo_restore",
+            "quality": request.quality,
+            "size": request.image_size,
+        }
+
+        job, was_billed = await self._create_job_with_billing(
+            user_id=user_id,
+            job_type="old_photo_restore",
+            prompt=prompt,
+            result_count=request.result_count,
+            quality=request.quality,
+            extra_job_kwargs={
+                "negative_prompt": None,
+                "aspect_ratio": "1:1",
+                "image_size": request.image_size,
+                "quality": request.quality,
+                "output_format": request.output_format,
+                "metadata": metadata,
+            },
+            feature_key_override="old_photo_restore",
+        )
+
+        await self._job_repo.attach_asset_to_job(
+            job_id=job.id,
+            asset_id=request.image_asset_id,
+            role="reference",
+            sort_order=0,
+        )
+
+        payload = {
+            "job_id": str(job.id),
+            "user_id": str(user_id),
+            "reference_asset_ids": [str(request.image_asset_id)],
+            "prompt": prompt,
+            "negative_prompt": None,
+            "aspect_ratio": "1:1",
+            "image_size": request.image_size,
+            "quality": request.quality,
+            "output_format": request.output_format,
+            "result_count": request.result_count,
+            "reference_strength": 1.0,
+        }
+        task_id = await self._dispatch_and_mark_queued(
+            job=job,
+            user_id=user_id,
+            task_name="old_photo_restore",
+            payload=payload,
+            event_payload={
+                "feature_key": "old_photo_restore",
+                "image_asset_id": str(request.image_asset_id),
             },
         )
         return job, task_id
@@ -405,8 +526,9 @@ class JobService:
                 "negative_prompt": request.negative_prompt,
                 "image_size": request.image_size,
                 "output_format": request.output_format,
-                "metadata": metadata,
+                "metadata": self._merge_prompt_blocks_metadata(metadata, request.prompt_blocks),
             },
+            feature_key_override=request.feature_key,
         )
 
         await self._job_repo.attach_asset_to_job(
@@ -434,16 +556,12 @@ class JobService:
             "output_format": request.output_format,
             "result_count": request.result_count,
         }
-        task_id = self._dispatch_task(job, "edit_image", payload)
-
-        await self._job_repo.update_status(
-            job_id=job.id, user_id=user_id, status="queued",
-        )
-        await self._job_repo.log_event(
-            job.id, "job_dispatched",
-            message=f"Celery task {task_id} enqueued",
-            payload={
-                "celery_task_id": task_id,
+        task_id = await self._dispatch_and_mark_queued(
+            job=job,
+            user_id=user_id,
+            task_name="edit_image",
+            payload=payload,
+            event_payload={
                 "original_asset_id": str(request.original_asset_id),
                 "mask_asset_id": str(request.mask_asset_id),
             },
@@ -495,6 +613,8 @@ class JobService:
                 job_id=job_id,
                 job_subscription_quota_used=job.subscription_quota_used,
                 job_credits_used=job.credits_used,
+                job_type=job.type,
+                feature_key=self._job_feature_key(job),
             )
             new_status = "canceled"
             await self._job_repo.update_status(
@@ -508,6 +628,12 @@ class JobService:
             return await self._job_repo.get_user_job(user_id, job_id)
 
         return job
+
+    @staticmethod
+    def _job_feature_key(job: Job) -> str | None:
+        metadata = job.extra_metadata if isinstance(job.extra_metadata, dict) else {}
+        feature_key = metadata.get("feature_key")
+        return feature_key if isinstance(feature_key, str) and feature_key else None
 
     # ── Read ───────────────────────────────────────────────────────────
 

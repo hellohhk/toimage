@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from app.core.database import AsyncSessionLocal
 from app.modules.billing.models import Product
+from app.modules.feature_credit_config import FeatureCreditConfigService
 
 
 PRODUCTS = [
@@ -152,6 +153,9 @@ async def seed_products() -> None:
             else:
                 session.add(Product(**spec))
                 print(f"  inserted {spec['platform']}/{spec['product_id']}")
+
+        feature_configs = await FeatureCreditConfigService(session).list_configs()
+        print(f"  ensured {len(feature_configs)} feature credit configs")
 
         await session.commit()
 

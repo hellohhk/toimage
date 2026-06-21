@@ -22,6 +22,7 @@ class _JobBaseRequest(BaseModel):
 
     prompt: str = Field(..., min_length=1, max_length=4000)
     prompt_blocks: dict | None = None
+    feature_key: str | None = Field(None, max_length=64)
     negative_prompt: str | None = Field(None, max_length=2000)
     aspect_ratio: str = Field("1:1")
     image_size: str = Field("1024x1024")
@@ -71,6 +72,19 @@ class ImageToImageRequest(_JobBaseRequest):
         return self
 
 
+class OldPhotoRestoreRequest(BaseModel):
+    """POST /v1/jobs/old-photo-restore"""
+
+    model_config = _job_config
+
+    image_asset_id: UUID = Field(..., description="UUID of the uploaded old photo")
+    feature_key: str | None = Field(None, max_length=64)
+    image_size: str = Field("1024x1024")
+    quality: str = Field("high")
+    output_format: str = Field("png")
+    result_count: int = Field(1, ge=1, le=1)
+
+
 # ─── Edit-image ─────────────────────────────────────────────────────────────────────────────
 
 class EditImageRequest(BaseModel):
@@ -85,6 +99,8 @@ class EditImageRequest(BaseModel):
     )
     mask_asset_id: UUID = Field(..., description="UUID of the mask asset (RGBA PNG)")
     prompt: str = Field(..., min_length=1, max_length=4000)
+    prompt_blocks: dict | None = None
+    feature_key: str | None = Field(None, max_length=64)
     negative_prompt: str | None = Field(None, max_length=2000)
     image_size: str = Field("auto", validation_alias=AliasChoices("size", "image_size"))
     quality: str = Field("medium")
@@ -149,6 +165,9 @@ class JobCostEstimate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_type: str
+    feature_key: str | None = None
+    feature_name: str | None = None
     result_count: int
     quality: str
     estimated_cost: int
+    enabled: bool = True

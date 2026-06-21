@@ -1,5 +1,18 @@
 export type PageKey = 'create' | 'history' | 'billing' | 'profile' | 'settings';
-export type GenerationMode = 'text_to_image' | 'image_to_image' | 'edit_image' | 'poster';
+export type GenerationMode =
+  | 'text_to_image'
+  | 'image_to_image'
+  | 'edit_image'
+  | 'poster'
+  | 'old_photo_restore';
+export type FeatureKey =
+  | 'text_to_image'
+  | 'image_to_image'
+  | 'inpaint'
+  | 'reference_image'
+  | 'image_fusion'
+  | 'poster_design'
+  | 'old_photo_restore';
 export type JobStatus =
   | 'pending'
   | 'queued'
@@ -70,6 +83,9 @@ export interface JobModel {
   error_message?: string | null;
   created_at: string;
   updated_at?: string | null;
+  queued_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
   metadata?: Record<string, unknown> | null;
   input_assets: JobAsset[];
   output_assets: JobAsset[];
@@ -89,6 +105,14 @@ export interface UploadResponse {
   width?: number | null;
   height?: number | null;
   file_size?: number | null;
+}
+
+export interface FeatureCreditConfig {
+  featureKey: FeatureKey | string;
+  featureName: string;
+  creditCost: number;
+  enabled: boolean;
+  sortOrder: number;
 }
 
 export interface ProductsResponse {
@@ -121,6 +145,9 @@ export interface CreditTransaction {
   description?: string | null;
   related_job_id?: string | null;
   related_payment_id?: string | null;
+  related_redeem_code_id?: string | null;
+  feature_key?: string | null;
+  credit_cost?: number | null;
   created_at: string;
 }
 
@@ -149,50 +176,41 @@ export interface BillingOrderStatus {
   created_at?: string | null;
 }
 
+export interface RedeemCodeResult {
+  success: boolean;
+  creditAmount: number;
+  newCreditBalance: number;
+  message: string;
+}
+
 export interface GeneralPromptFields {
   subject: string;
-  actionState: string;
   scene: string;
   style: string;
-  lighting: string;
-  cameraComposition: string;
-  colorMood: string;
-  details: string;
-  quality: string;
+  composition: string;
+  lightingMood: string;
   negative: string;
 }
 
-export interface ImageToImagePromptFields {
+export interface EditPromptFields {
   editGoal: string;
   keepUnchanged: string;
-  changeTarget: string;
-  referenceStyle: string;
-  sceneChange: string;
-  lightingChange: string;
-  details: string;
-  similarityRequirement: string;
+  blendMode: string;
+  editStrength: string;
   negative: string;
 }
 
 export interface PosterPromptFields {
-  purpose: string;
-  theme: string;
-  audience: string;
+  posterPurpose: string;
   mainVisual: string;
-  style: string;
-  colors: string;
-  layout: string;
-  aspectRatio: string;
   headline: string;
-  subheadline: string;
-  cta: string;
-  reserveTextArea: string;
-  backgroundOnly: boolean;
+  styleColor: string;
+  layout: string;
   negative: string;
 }
 
 export interface PromptBlocks {
   general?: Partial<GeneralPromptFields>;
-  image_to_image?: Partial<ImageToImagePromptFields>;
+  edit_image?: Partial<EditPromptFields>;
   poster?: Partial<PosterPromptFields>;
 }

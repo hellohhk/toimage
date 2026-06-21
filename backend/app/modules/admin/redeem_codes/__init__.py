@@ -1,0 +1,1 @@
+"""Admin redeem code routes."""

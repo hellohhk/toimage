@@ -5,8 +5,11 @@ import 'package:go_router/go_router.dart';
 import '../../core/api/api_result.dart';
 import '../../core/constants/api_constants.dart';
 import '../../core/models/asset_model.dart';
+import '../../core/models/feature_credit_config_model.dart';
 import '../../core/models/job_model.dart';
+import '../../core/prompt/prompt_builder.dart';
 import '../../core/repositories/asset_repository.dart';
+import '../../core/repositories/feature_credit_config_repository.dart';
 import '../../core/repositories/job_repository.dart';
 import '../../core/repositories/summary_repository.dart';
 import '../../core/services/image_save/image_save_service.dart';
@@ -20,13 +23,20 @@ enum CreateMode {
   textToImage(
       'text_to_image', '文生图', Icons.text_fields_rounded, '通过文字描述生成精美图片'),
   imageToImage(
-      'image_to_image', '图生图', Icons.image_search_rounded, '上传参考图生成相关图片'),
-  editImage('edit_image', '图片编辑', Icons.edit_rounded, '涂抹图片局部后定向修改');
+      'image_to_image', '图生图', Icons.image_search_rounded, '上传图片并按提示词生成新图'),
+  editImage('edit_image', '图片编辑', Icons.edit_rounded, '涂抹图片局部后定向修改'),
+  poster('poster', '海报设计', Icons.campaign_rounded, '生成适合宣传和活动的海报');
 
   final String value;
   final String label;
   final IconData icon;
   final String description;
+  String get featureKey => switch (this) {
+        CreateMode.textToImage => 'text_to_image',
+        CreateMode.imageToImage => 'image_to_image',
+        CreateMode.editImage => 'inpaint',
+        CreateMode.poster => 'poster_design',
+      };
 
   const CreateMode(this.value, this.label, this.icon, this.description);
 
@@ -57,10 +67,10 @@ class CreateWorkspaceScreen extends ConsumerStatefulWidget {
 class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   late CreateMode _mode;
   late final TextEditingController _promptCtrl;
-  final _negativePromptCtrl = TextEditingController();
   final List<_UploadEntry> _uploads = [];
   Map<String, dynamic>? _promptBlocks;
   int _promptHelperResetKey = 0;
+  FeatureCreditConfigs? _featureCreditConfigs;
 
   String _aspectRatio = '1:1';
   String _imageSize = '1024x1024';
@@ -79,6 +89,7 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
     super.initState();
     _mode = CreateMode.fromValue(widget.initialMode);
     _promptCtrl = TextEditingController(text: widget.initialPrompt ?? '');
+    _loadFeatureCreditConfigs();
   }
 
   @override
@@ -104,7 +115,6 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   @override
   void dispose() {
     _promptCtrl.dispose();
-    _negativePromptCtrl.dispose();
     super.dispose();
   }
 
@@ -122,9 +132,13 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
               onClear: _clearWorkspace,
             ),
             const SizedBox(height: 14),
-            _ModeTabs(selected: _mode, onChanged: _setMode),
+            _ModeTabs(
+              selected: _mode,
+              onChanged: _setMode,
+              configForMode: _featureConfigForMode,
+            ),
             const SizedBox(height: 20),
-            if (_mode != CreateMode.textToImage) ...[
+            if (_mode == CreateMode.imageToImage) ...[
               _ReferenceUploadPanel(
                 mode: _mode,
                 uploads: _uploads,
@@ -139,7 +153,6 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
               helperKey: ValueKey(_promptHelperResetKey),
               mode: _mode,
               promptCtrl: _promptCtrl,
-              negativePromptCtrl: _negativePromptCtrl,
               onPromptBlocksChanged: (value) =>
                   setState(() => _promptBlocks = value),
             ),
@@ -162,12 +175,15 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             _ResultPreviewPanel(
               job: _lastResult,
               saving: _saving,
-              onRegenerate: _generate,
+              onRegenerate: _currentFeatureConfig.enabled ? _generate : null,
               onDownload: _saveFirstResult,
             ),
             const SizedBox(height: 16),
+            _FeatureCreditNotice(config: _currentFeatureConfig),
+            const SizedBox(height: 10),
             RGradientButton(
-              onPressed: _isUploading ? null : _generate,
+              onPressed:
+                  _isUploading || !_currentFeatureConfig.enabled ? null : _generate,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -187,6 +203,11 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
 
   void _setMode(CreateMode mode) {
     if (mode == _mode) return;
+    final config = _featureConfigForMode(mode);
+    if (!config.enabled) {
+      _showError('该功能暂未开放');
+      return;
+    }
     if (mode == CreateMode.editImage) {
       context.go('/image-edit');
       return;
@@ -204,7 +225,6 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   void _clearWorkspace() {
     setState(() {
       _promptCtrl.clear();
-      _negativePromptCtrl.clear();
       _uploads.clear();
       _promptBlocks = null;
       _promptHelperResetKey++;
@@ -258,6 +278,10 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   }
 
   Future<void> _generate() async {
+    if (!_currentFeatureConfig.enabled) {
+      _showError('该功能暂未开放');
+      return;
+    }
     final error = _validate();
     if (error != null) {
       _showError(error);
@@ -265,9 +289,6 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
     }
 
     final prompt = _promptCtrl.text.trim();
-    final negative = _negativePromptCtrl.text.trim().isEmpty
-        ? null
-        : _negativePromptCtrl.text.trim();
     final uploaded = _uploads
         .where((entry) =>
             entry.state == _UploadState.success && entry.result != null)
@@ -277,7 +298,16 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
       return switch (_mode) {
         CreateMode.textToImage => JobRepository.instance.createTextToImageJob(
             prompt: prompt,
-            negativePrompt: negative,
+            featureKey: _currentFeatureConfig.featureKey,
+            aspectRatio: _aspectRatio,
+            imageSize: _imageSize,
+            quality: _quality,
+            resultCount: _resultCount,
+            promptBlocks: _promptBlocks,
+          ),
+        CreateMode.poster => JobRepository.instance.createTextToImageJob(
+            prompt: prompt,
+            featureKey: _currentFeatureConfig.featureKey,
             aspectRatio: _aspectRatio,
             imageSize: _imageSize,
             quality: _quality,
@@ -288,7 +318,7 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             inputAssetIds:
                 uploaded.map((entry) => entry.result!.assetId).toList(),
             prompt: prompt,
-            negativePrompt: negative,
+            featureKey: _currentFeatureConfig.featureKey,
             aspectRatio: _aspectRatio,
             imageSize: _imageSize,
             quality: _quality,
@@ -306,6 +336,25 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
     if (result?.status == JobStatus.succeeded) {
       setState(() => _lastResult = result);
       ref.invalidate(dashboardSummaryProvider);
+    }
+  }
+
+  FeatureCreditConfigModel get _currentFeatureConfig =>
+      _featureConfigForMode(_mode);
+
+  FeatureCreditConfigModel _featureConfigForMode(CreateMode mode) {
+    return (_featureCreditConfigs ?? FeatureCreditConfigs(const []))
+        .get(mode.featureKey);
+  }
+
+  Future<void> _loadFeatureCreditConfigs() async {
+    final result = await FeatureCreditConfigRepository.instance.list();
+    if (!mounted) return;
+    switch (result) {
+      case ApiSuccess(data: final data):
+        setState(() => _featureCreditConfigs = data);
+      case ApiError():
+        setState(() => _featureCreditConfigs = FeatureCreditConfigs(const []));
     }
   }
 
@@ -398,14 +447,20 @@ class _WorkspaceHeader extends StatelessWidget {
 class _ModeTabs extends StatelessWidget {
   final CreateMode selected;
   final ValueChanged<CreateMode> onChanged;
+  final FeatureCreditConfigModel Function(CreateMode mode) configForMode;
 
-  const _ModeTabs({required this.selected, required this.onChanged});
+  const _ModeTabs({
+    required this.selected,
+    required this.onChanged,
+    required this.configForMode,
+  });
 
   @override
   Widget build(BuildContext context) {
     const modes = [
       CreateMode.textToImage,
       CreateMode.imageToImage,
+      CreateMode.poster,
       CreateMode.editImage,
     ];
     return RGlassCard(
@@ -414,6 +469,8 @@ class _ModeTabs extends StatelessWidget {
       child: Row(
         children: modes.map((mode) {
           final active = mode == selected;
+          final config = configForMode(mode);
+          final disabled = !config.enabled;
           return Expanded(
             child: InkWell(
               borderRadius: BorderRadius.circular(12),
@@ -432,8 +489,11 @@ class _ModeTabs extends StatelessWidget {
                   children: [
                     Icon(
                       mode.icon,
-                      color:
-                          active ? RedesignColors.primary : RedesignColors.text,
+                      color: disabled
+                          ? RedesignColors.muted
+                          : active
+                              ? RedesignColors.primary
+                              : RedesignColors.text,
                     ),
                     const SizedBox(height: 4),
                     Text(
@@ -442,8 +502,24 @@ class _ModeTabs extends StatelessWidget {
                       style: TextStyle(
                         color: active
                             ? RedesignColors.primary
-                            : RedesignColors.text,
+                            : disabled
+                                ? RedesignColors.muted
+                                : RedesignColors.text,
                         fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      disabled
+                          ? '暂未开放'
+                          : config.creditCost == 0
+                              ? '免费'
+                              : '${config.creditCost} 积分',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: RedesignColors.muted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
@@ -453,6 +529,44 @@ class _ModeTabs extends StatelessWidget {
           );
         }).toList(),
       ),
+    );
+  }
+}
+
+class _FeatureCreditNotice extends StatelessWidget {
+  final FeatureCreditConfigModel config;
+
+  const _FeatureCreditNotice({required this.config});
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = !config.enabled;
+    final text = disabled
+        ? '该功能暂未开放'
+        : config.creditCost == 0
+            ? '${config.featureName}当前免费'
+            : '${config.featureName}每次生成消耗 ${config.creditCost} 积分';
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(
+          disabled ? Icons.lock_outline_rounded : Icons.toll_rounded,
+          size: 16,
+          color: disabled ? RedesignColors.danger : RedesignColors.muted,
+        ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: disabled ? RedesignColors.danger : RedesignColors.muted,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -529,14 +643,12 @@ class _PromptPanel extends StatelessWidget {
   final Key helperKey;
   final CreateMode mode;
   final TextEditingController promptCtrl;
-  final TextEditingController negativePromptCtrl;
   final ValueChanged<Map<String, dynamic>?> onPromptBlocksChanged;
 
   const _PromptPanel({
     required this.helperKey,
     required this.mode,
     required this.promptCtrl,
-    required this.negativePromptCtrl,
     required this.onPromptBlocksChanged,
   });
 
@@ -546,7 +658,11 @@ class _PromptPanel extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         RSectionTitle(
-          title: mode == CreateMode.textToImage ? '描述你的创意' : '描述生成方向',
+          title: mode == CreateMode.poster
+              ? '描述海报需求'
+              : mode == CreateMode.textToImage
+                  ? '描述你的创意'
+                  : '描述生成方向',
         ),
         const SizedBox(height: 10),
         RGlassCard(
@@ -571,18 +687,11 @@ class _PromptPanel extends StatelessWidget {
               PromptHelperSection(
                 key: helperKey,
                 promptController: promptCtrl,
+                mode: mode == CreateMode.poster
+                    ? PromptHelperMode.poster
+                    : PromptHelperMode.general,
                 showImageToImageHelper: mode == CreateMode.imageToImage,
                 onPromptBlocksChanged: onPromptBlocksChanged,
-              ),
-              const Divider(height: 20),
-              TextField(
-                controller: negativePromptCtrl,
-                minLines: 1,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  border: InputBorder.none,
-                  hintText: '不想出现的内容，可选',
-                ),
               ),
             ],
           ),
@@ -753,7 +862,7 @@ class _SettingsPanel extends StatelessWidget {
 class _ResultPreviewPanel extends StatelessWidget {
   final JobModel? job;
   final bool saving;
-  final VoidCallback onRegenerate;
+  final VoidCallback? onRegenerate;
   final VoidCallback onDownload;
 
   const _ResultPreviewPanel({

@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/api/api_result.dart';
+import '../../core/models/feature_credit_config_model.dart';
 import '../../core/models/job_model.dart';
 import '../../core/models/summary_model.dart';
+import '../../core/repositories/feature_credit_config_repository.dart';
 import '../../core/repositories/summary_repository.dart';
 import '../../shared/widgets/app_network_image.dart';
 import '../../shared/widgets/redesign.dart';
@@ -21,6 +24,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _aspectRatio = '1:1';
   String _quality = 'high';
   int _resultCount = 2;
+  FeatureCreditConfigs? _featureCreditConfigs;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFeatureCreditConfigs();
+  }
 
   @override
   void dispose() {
@@ -58,11 +68,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onResultCountChanged: (value) =>
                       setState(() => _resultCount = value),
                   onGenerate: () => _openCreate('text_to_image'),
+                  featureConfig: _featureConfigForMode('text_to_image'),
                 ),
                 const SizedBox(height: 22),
                 const RSectionTitle(title: '功能入口'),
                 const SizedBox(height: 12),
-                _FeatureEntryGrid(onOpen: _openCreate),
+                _FeatureEntryGrid(
+                  onOpen: _openCreate,
+                  configForMode: _featureConfigForMode,
+                ),
                 const SizedBox(height: 22),
                 _RecentResultsSection(results: summary.recentResults),
                 const SizedBox(height: 22),
@@ -116,8 +130,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   void _openCreate(String mode) {
+    final config = _featureConfigForMode(mode);
+    if (!config.enabled) {
+      _showError('该功能暂未开放');
+      return;
+    }
     if (mode == 'edit_image') {
       context.go('/image-edit');
+      return;
+    }
+    if (mode == 'old_photo_restore') {
+      context.go('/old-photo-restore');
       return;
     }
     final prompt = _promptCtrl.text.trim();
@@ -126,6 +149,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       query['prompt'] = prompt;
     }
     context.go(Uri(path: '/create', queryParameters: query).toString());
+  }
+
+  FeatureCreditConfigModel _featureConfigForMode(String mode) {
+    final key = switch (mode) {
+      'edit_image' => 'inpaint',
+      'poster' => 'poster_design',
+      _ => mode,
+    };
+    final configs = _featureCreditConfigs;
+    if (key == 'old_photo_restore' &&
+        (configs == null || !configs.contains(key))) {
+      return const FeatureCreditConfigModel(
+        featureKey: 'old_photo_restore',
+        featureName: '老照片修复',
+        creditCost: 0,
+        enabled: false,
+        sortOrder: 70,
+      );
+    }
+    return (configs ?? FeatureCreditConfigs(const [])).get(key);
+  }
+
+  Future<void> _loadFeatureCreditConfigs() async {
+    final result = await FeatureCreditConfigRepository.instance.list();
+    if (!mounted) return;
+    switch (result) {
+      case ApiSuccess(data: final data):
+        setState(() => _featureCreditConfigs = data);
+      case ApiError():
+        setState(() => _featureCreditConfigs = FeatureCreditConfigs(const []));
+    }
+  }
+
+  void _showError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: RedesignColors.danger,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 }
 
@@ -232,6 +296,7 @@ class _PromptComposer extends StatelessWidget {
   final ValueChanged<String> onQualityChanged;
   final ValueChanged<int> onResultCountChanged;
   final VoidCallback onGenerate;
+  final FeatureCreditConfigModel featureConfig;
 
   const _PromptComposer({
     required this.promptCtrl,
@@ -244,6 +309,7 @@ class _PromptComposer extends StatelessWidget {
     required this.onQualityChanged,
     required this.onResultCountChanged,
     required this.onGenerate,
+    required this.featureConfig,
   });
 
   @override
@@ -355,8 +421,10 @@ class _PromptComposer extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 18),
+        _HomeFeatureCreditNotice(config: featureConfig),
+        const SizedBox(height: 10),
         RGradientButton(
-          onPressed: onGenerate,
+          onPressed: featureConfig.enabled ? onGenerate : null,
           child: const Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -364,6 +432,44 @@ class _PromptComposer extends StatelessWidget {
               SizedBox(width: 10),
               Text('立即生成'),
             ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _HomeFeatureCreditNotice extends StatelessWidget {
+  final FeatureCreditConfigModel config;
+
+  const _HomeFeatureCreditNotice({required this.config});
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = !config.enabled;
+    final text = disabled
+        ? '该功能暂未开放'
+        : config.creditCost == 0
+            ? '${config.featureName}当前免费'
+            : '${config.featureName}每次生成消耗 ${config.creditCost} 积分';
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(
+          disabled ? Icons.lock_outline_rounded : Icons.toll_rounded,
+          size: 16,
+          color: disabled ? RedesignColors.danger : RedesignColors.muted,
+        ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: disabled ? RedesignColors.danger : RedesignColors.muted,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
           ),
         ),
       ],
@@ -550,8 +656,12 @@ class _RatioTile extends StatelessWidget {
 
 class _FeatureEntryGrid extends StatelessWidget {
   final ValueChanged<String> onOpen;
+  final FeatureCreditConfigModel Function(String mode) configForMode;
 
-  const _FeatureEntryGrid({required this.onOpen});
+  const _FeatureEntryGrid({
+    required this.onOpen,
+    required this.configForMode,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -571,11 +681,25 @@ class _FeatureEntryGrid extends StatelessWidget {
         color: Color(0xFFEFFBF7),
       ),
       _FeatureEntry(
+        title: '海报设计',
+        subtitle: '宣传活动\n海报快速生成',
+        mode: 'poster',
+        asset: RedesignAssets.featureTextToImage,
+        color: Color(0xFFFFF7E8),
+      ),
+      _FeatureEntry(
         title: '图片编辑',
         subtitle: '涂抹区域\n定向修改图片',
         mode: 'edit_image',
         asset: RedesignAssets.featureImageEdit,
         color: Color(0xFFFFF3EA),
+      ),
+      _FeatureEntry(
+        title: '老照片修复',
+        subtitle: '高清修复\n自然彩色化',
+        mode: 'old_photo_restore',
+        asset: RedesignAssets.featureImageToImage,
+        color: Color(0xFFF0F3FF),
       ),
     ];
 
@@ -589,7 +713,11 @@ class _FeatureEntryGrid extends StatelessWidget {
               .map(
                 (entry) => SizedBox(
                   width: cardWidth,
-                  child: _FeatureCard(entry: entry, onTap: () => onOpen(entry.mode)),
+                  child: _FeatureCard(
+                    entry: entry,
+                    config: configForMode(entry.mode),
+                    onTap: () => onOpen(entry.mode),
+                  ),
                 ),
               )
               .toList(),
@@ -601,9 +729,14 @@ class _FeatureEntryGrid extends StatelessWidget {
 
 class _FeatureCard extends StatelessWidget {
   final _FeatureEntry entry;
+  final FeatureCreditConfigModel config;
   final VoidCallback onTap;
 
-  const _FeatureCard({required this.entry, required this.onTap});
+  const _FeatureCard({
+    required this.entry,
+    required this.config,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -641,6 +774,8 @@ class _FeatureCard extends StatelessWidget {
                       height: 1.4,
                     ),
                   ),
+                  const SizedBox(height: 6),
+                  _FeatureCostTag(config: config),
                 ],
               ),
             ),
@@ -650,6 +785,39 @@ class _FeatureCard extends StatelessWidget {
               child: Image.asset(entry.asset, width: 54, height: 54),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FeatureCostTag extends StatelessWidget {
+  final FeatureCreditConfigModel config;
+
+  const _FeatureCostTag({required this.config});
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = !config.enabled;
+    final label = disabled
+        ? '暂未开放'
+        : config.creditCost == 0
+            ? '免费'
+            : '${config.creditCost} 积分/次';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.8),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: disabled ? RedesignColors.danger : RedesignColors.muted,
+          fontSize: 11,
+          fontWeight: FontWeight.w800,
         ),
       ),
     );
@@ -858,6 +1026,7 @@ IconData _modeIcon(String mode) {
   return switch (mode) {
     'image_to_image' => Icons.image_search_rounded,
     'edit_image' => Icons.edit_rounded,
+    'old_photo_restore' => Icons.restore_rounded,
     _ => Icons.text_fields_rounded,
   };
 }
@@ -866,6 +1035,7 @@ String _modeLabel(String mode) {
   return switch (mode) {
     'image_to_image' => '图生图',
     'edit_image' => '图片编辑',
+    'old_photo_restore' => '老照片修复',
     _ => '文生图',
   };
 }

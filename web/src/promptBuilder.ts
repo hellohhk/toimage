@@ -1,139 +1,128 @@
-import type {
-  GeneralPromptFields,
-  ImageToImagePromptFields,
-  PosterPromptFields,
-  PromptBlocks,
-} from './types';
+import type { EditPromptFields, GeneralPromptFields, PosterPromptFields, PromptBlocks } from './types';
 
 export const emptyGeneralFields: GeneralPromptFields = {
   subject: '',
-  actionState: '',
   scene: '',
   style: '',
-  lighting: '',
-  cameraComposition: '',
-  colorMood: '',
-  details: '',
-  quality: '',
+  composition: '',
+  lightingMood: '',
   negative: '',
 };
 
-export const emptyImageToImageFields: ImageToImagePromptFields = {
+export const emptyEditFields: EditPromptFields = {
   editGoal: '',
   keepUnchanged: '',
-  changeTarget: '',
-  referenceStyle: '',
-  sceneChange: '',
-  lightingChange: '',
-  details: '',
-  similarityRequirement: '',
+  blendMode: '',
+  editStrength: '',
   negative: '',
 };
 
 export const emptyPosterFields: PosterPromptFields = {
-  purpose: '',
-  theme: '',
-  audience: '',
+  posterPurpose: '',
   mainVisual: '',
-  style: '',
-  colors: '',
-  layout: '',
-  aspectRatio: '',
   headline: '',
-  subheadline: '',
-  cta: '',
-  reserveTextArea: '',
-  backgroundOnly: false,
+  styleColor: '',
+  layout: '',
   negative: '',
 };
 
-type TextObject = object;
-
-function clean(value: string | boolean | undefined): string {
+function clean(value: string | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function hasTextFields(fields: TextObject): boolean {
-  return Object.values(fields).some((value) => typeof value === 'string' && value.trim().length > 0);
+function normalizeAvoidContent(value: string): string {
+  return value
+    .trim()
+    .replace(/^避免出现/, '')
+    .replace(/^避免/, '')
+    .replace(/^不要/, '')
+    .trim()
+    .replace(/^[：:，,、\s]+/, '');
 }
 
-function sentence(label: string, value: string | undefined): string | null {
-  const text = clean(value);
-  return text ? `${label}${text}。` : null;
-}
-
-function withoutEmpty<T extends TextObject>(fields: T): Partial<T> {
+function withoutEmpty<T extends object>(fields: T): Partial<T> {
   return Object.fromEntries(
-    Object.entries(fields).filter(([, value]) => {
-      if (typeof value === 'boolean') return value;
-      return typeof value === 'string' && value.trim().length > 0;
-    }),
+    Object.entries(fields).filter(([, value]) => typeof value === 'string' && value.trim().length > 0),
   ) as Partial<T>;
 }
 
 export function buildGeneralPrompt(fields: GeneralPromptFields): string {
   const parts = [
-    sentence('生成主体：', fields.subject),
-    sentence('动作或状态：', fields.actionState),
-    sentence('场景：', fields.scene),
-    sentence('视觉风格：', fields.style),
-    sentence('光线：', fields.lighting),
-    sentence('镜头与构图：', fields.cameraComposition),
-    sentence('色彩情绪：', fields.colorMood),
-    sentence('细节要求：', fields.details),
-    sentence('质量要求：', fields.quality),
-    sentence('避免内容：', fields.negative),
-  ];
-  return parts.filter(Boolean).join(' ');
+    clean(fields.subject),
+    clean(fields.scene),
+    clean(fields.style),
+    clean(fields.composition),
+    clean(fields.lightingMood),
+  ].filter(Boolean);
+
+  const sentences: string[] = [];
+  if (parts.length > 0) {
+    sentences.push(`${parts.join('，')}，画面清晰自然，细节丰富。`);
+  }
+
+  const avoid = normalizeAvoidContent(clean(fields.negative));
+  if (avoid) {
+    sentences.push(`避免出现${avoid}。`);
+  }
+
+  return sentences.join('');
 }
 
-export function buildImageToImagePrompt(fields: ImageToImagePromptFields): string {
-  const parts = [
-    sentence('基于输入图片进行创作，编辑目标：', fields.editGoal),
-    sentence('保持不变：', fields.keepUnchanged),
-    sentence('需要改变：', fields.changeTarget),
-    sentence('参考风格：', fields.referenceStyle),
-    sentence('场景变化：', fields.sceneChange),
-    sentence('光线变化：', fields.lightingChange),
-    sentence('细节要求：', fields.details),
-    sentence('相似度要求：', fields.similarityRequirement),
-    sentence('避免内容：', fields.negative),
-  ];
-  return parts.filter(Boolean).join(' ');
+export function buildEditPrompt(fields: EditPromptFields): string {
+  const goal = clean(fields.editGoal);
+  const keep = clean(fields.keepUnchanged);
+  const blend = clean(fields.blendMode);
+  const strength = clean(fields.editStrength);
+  const avoid = normalizeAvoidContent(clean(fields.negative));
+
+  if (![goal, keep, blend, strength, avoid].some(Boolean)) return '';
+
+  const sentences: string[] = [];
+  sentences.push(goal ? `请仅对选中区域进行编辑，${goal}。` : '请仅对选中区域进行编辑。');
+  sentences.push(
+    keep
+      ? `${keep}，未选中区域不要发生变化。`
+      : '未选中区域保持不变，不要改变未涂抹区域的构图、人物、物体、背景、光影和细节。',
+  );
+  const requirements = [blend, strength].filter(Boolean);
+  if (requirements.length > 0) {
+    sentences.push(`编辑结果需要${requirements.join('，')}。`);
+  }
+  if (avoid) {
+    sentences.push(`避免出现${avoid}。`);
+  }
+  return sentences.join('');
 }
 
 export function buildPosterPrompt(fields: PosterPromptFields): string {
-  const parts = [
-    sentence('创建一张海报，海报用途：', fields.purpose),
-    sentence('核心主题或卖点：', fields.theme),
-    sentence('目标受众：', fields.audience),
-    sentence('主视觉：', fields.mainVisual),
-    sentence('海报风格：', fields.style),
-    sentence('配色方案：', fields.colors),
-    sentence('版式层级：', fields.layout),
-    sentence('画面比例或使用场景：', fields.aspectRatio),
-    sentence('标题文案参考：', fields.headline),
-    sentence('副标题文案参考：', fields.subheadline),
-    sentence('行动按钮文案参考：', fields.cta),
-    sentence('预留文字区域：', fields.reserveTextArea),
-  ];
+  const purpose = clean(fields.posterPurpose);
+  const visual = clean(fields.mainVisual);
+  const headline = clean(fields.headline);
+  const styleColor = clean(fields.styleColor);
+  const layout = clean(fields.layout);
+  const avoid = normalizeAvoidContent(clean(fields.negative));
 
-  if (fields.reserveTextArea.trim()) {
-    parts.push('请为后期排版保留干净、可读、留白充足的文字区域。');
-  }
-  if (fields.backgroundOnly) {
-    parts.push(
-      '仅生成背景模式：不要生成任何真实可读文字、品牌字样或标志，只生成无文字海报背景，并清晰预留标题、副标题和行动按钮的排版区域。',
-    );
-  }
-  if (fields.negative.trim()) {
-    parts.push(`避免内容：${fields.negative.trim()}。`);
-  }
-  if (fields.headline.trim() || fields.subheadline.trim() || fields.cta.trim()) {
-    parts.push('不要依赖图像模型生成准确中文文字，实际文字后续会由应用叠加。');
-  }
+  if (![purpose, visual, headline, styleColor, layout, avoid].some(Boolean)) return '';
 
-  return parts.filter(Boolean).join(' ');
+  const sentences: string[] = [];
+  sentences.push(purpose ? `设计一张用于${purpose}的海报。` : '设计一张具有商业设计感的海报。');
+  const visualParts = [
+    visual ? `画面主视觉是${visual}` : '',
+    styleColor ? `整体采用${styleColor}` : '',
+  ].filter(Boolean);
+  if (visualParts.length > 0) {
+    sentences.push(`${visualParts.join('，')}，画面高级、清晰、有吸引力，具有海报设计感。`);
+  }
+  if (layout) {
+    sentences.push(`版式采用${layout}，信息层级清晰，文字区域清晰可读。`);
+  }
+  if (headline) {
+    sentences.push(`海报需要体现标题“${headline}”，并预留清晰的标题文字区域。`);
+  }
+  if (avoid) {
+    sentences.push(`避免出现${avoid}。`);
+  }
+  return sentences.join('');
 }
 
 export function appendPrompt(currentPrompt: string, generatedPrompt: string): string {
@@ -146,18 +135,17 @@ export function appendPrompt(currentPrompt: string, generatedPrompt: string): st
 
 export function collectPromptBlocks(
   general: GeneralPromptFields,
-  imageToImage: ImageToImagePromptFields,
-  poster: PosterPromptFields,
-  includeImageToImage: boolean,
-  includePoster: boolean,
+  edit?: EditPromptFields,
+  poster?: PosterPromptFields,
+  mode: 'general' | 'edit_image' | 'poster' = 'general',
 ): PromptBlocks | undefined {
   const promptBlocks: PromptBlocks = {};
-  if (hasTextFields(general)) promptBlocks.general = withoutEmpty(general);
-  if (includeImageToImage && hasTextFields(imageToImage)) {
-    promptBlocks.image_to_image = withoutEmpty(imageToImage);
-  }
-  if (includePoster && (hasTextFields(poster) || poster.backgroundOnly)) {
+  if (mode === 'edit_image' && edit && Object.values(edit).some((value) => value.trim().length > 0)) {
+    promptBlocks.edit_image = withoutEmpty(edit);
+  } else if (mode === 'poster' && poster && Object.values(poster).some((value) => value.trim().length > 0)) {
     promptBlocks.poster = withoutEmpty(poster);
+  } else if (mode === 'general' && Object.values(general).some((value) => value.trim().length > 0)) {
+    promptBlocks.general = withoutEmpty(general);
   }
   return Object.keys(promptBlocks).length ? promptBlocks : undefined;
 }

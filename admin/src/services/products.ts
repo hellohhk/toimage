@@ -46,12 +46,15 @@ export interface ProductPayload {
   active?: boolean;
 }
 
+export type ProductUpdatePayload = Omit<ProductPayload, 'platform'>;
+
 export const productsService = {
   list: (params?: ProductListParams) =>
     request<AdminProductListResponse>({ method: 'GET', url: '/products', params }),
   create: (data: ProductPayload) => request({ method: 'POST', url: '/products', data }),
-  update: (id: string, data: Partial<ProductPayload>) =>
+  update: (id: string, data: Partial<ProductUpdatePayload>) =>
     request({ method: 'PUT', url: `/products/${id}`, data }),
   enable: (id: string) => request({ method: 'POST', url: `/products/${id}/enable` }),
   disable: (id: string) => request({ method: 'POST', url: `/products/${id}/disable` }),
+  remove: (id: string) => request({ method: 'DELETE', url: `/products/${id}` }),
 };

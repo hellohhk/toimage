@@ -1,11 +1,120 @@
 enum PromptHelperMode {
   general,
   imageToImage,
+  editImage,
   poster,
 }
 
 class PromptBuilder {
   PromptBuilder._();
+
+  static String simple({
+    String? subject,
+    String? scene,
+    String? style,
+    String? composition,
+    String? lightingMood,
+    String? negative,
+  }) {
+    final s = _clean(subject);
+    final sc = _clean(scene);
+    final st = _clean(style);
+    final comp = _clean(composition);
+    final lightMood = _clean(lightingMood);
+    final avoid = _clean(negative);
+
+    if (!_hasAny([s, sc, st, comp, lightMood, avoid])) return '';
+
+    final sentences = <String>[];
+    final visual = _joinClauses([
+      if (s != null) s,
+      if (sc != null) sc,
+      if (st != null) st,
+      if (comp != null) comp,
+      if (lightMood != null) lightMood,
+    ]);
+
+    if (visual.isNotEmpty) {
+      sentences.add('$visual，画面清晰自然，细节丰富。');
+    }
+    if (avoid != null) {
+      sentences.add('避免出现${_normalizeAvoidContent(avoid)}。');
+    }
+    return sentences.join('');
+  }
+
+  static String editImage({
+    String? editGoal,
+    String? keepUnchanged,
+    String? blendMode,
+    String? editStrength,
+    String? negative,
+  }) {
+    final goal = _clean(editGoal);
+    final keep = _clean(keepUnchanged);
+    final blend = _clean(blendMode);
+    final strength = _clean(editStrength);
+    final avoid = _clean(negative);
+
+    if (!_hasAny([goal, keep, blend, strength, avoid])) return '';
+
+    final sentences = <String>[];
+    sentences.add(goal == null ? '请仅对选中区域进行编辑。' : '请仅对选中区域进行编辑，$goal。');
+    sentences.add(
+      keep == null
+          ? '未选中区域保持不变，不要改变未涂抹区域的构图、人物、物体、背景、光影和细节。'
+          : '$keep，未选中区域不要发生变化。',
+    );
+    final requirements = _joinClauses([
+      if (blend != null) blend,
+      if (strength != null) strength,
+    ]);
+    if (requirements.isNotEmpty) {
+      sentences.add('编辑结果需要$requirements。');
+    }
+    if (avoid != null) {
+      sentences.add('避免出现${_normalizeAvoidContent(avoid)}。');
+    }
+    return sentences.join('');
+  }
+
+  static String posterDesign({
+    String? posterPurpose,
+    String? mainVisual,
+    String? headline,
+    String? styleColor,
+    String? layout,
+    String? negative,
+  }) {
+    final purpose = _clean(posterPurpose);
+    final visual = _clean(mainVisual);
+    final title = _clean(headline);
+    final style = _clean(styleColor);
+    final layoutText = _clean(layout);
+    final avoid = _clean(negative);
+
+    if (!_hasAny([purpose, visual, title, style, layoutText, avoid])) return '';
+
+    final sentences = <String>[];
+    sentences.add(purpose == null ? '设计一张具有商业设计感的海报。' : '设计一张用于$purpose的海报。');
+    final visualParts = _joinClauses([
+      if (visual != null) '画面主视觉是$visual',
+      if (style != null) '整体采用$style',
+    ]);
+    if (visualParts.isNotEmpty) {
+      sentences.add('$visualParts，画面高级、清晰、有吸引力，具有海报设计感。');
+    }
+    if (layoutText != null) {
+      sentences.add('版式采用$layoutText，信息层级清晰，文字区域清晰可读。');
+    }
+    if (title != null) {
+      sentences.add('海报需要体现标题“$title”，并预留清晰的标题文字区域。');
+    }
+    if (avoid != null) {
+      sentences.add('避免出现${_normalizeAvoidContent(avoid)}。');
+    }
+    return sentences.join('');
+  }
 
   static String general({
     String? subject,
@@ -35,7 +144,6 @@ class PromptBuilder {
     }
 
     final sentences = <String>[];
-
     final opening = StringBuffer();
     if (s != null) {
       opening.write('生成一张以$s为核心的');
@@ -70,11 +178,9 @@ class PromptBuilder {
     }
 
     sentences.add('请确保主体明确、构图自然、细节清晰、风格统一，整体视觉效果自然真实。');
-
     if (avoid != null) {
-      sentences.add(_sentence('避免出现$avoid'));
+      sentences.add(_sentence('避免出现${_normalizeAvoidContent(avoid)}'));
     }
-
     return sentences.join('');
   }
 
@@ -99,22 +205,11 @@ class PromptBuilder {
     final similarity = _clean(similarityRequirement);
     final avoid = _clean(negative);
 
-    if (!_hasAny([
-      goal,
-      keep,
-      change,
-      style,
-      scene,
-      light,
-      detail,
-      similarity,
-      avoid,
-    ])) {
+    if (!_hasAny([goal, keep, change, style, scene, light, detail, similarity, avoid])) {
       return '';
     }
 
     final sentences = <String>[];
-
     if (goal != null && style != null) {
       sentences.add(_sentence('请基于输入图片进行图生图生成，围绕“$goal”进行调整，整体视觉风格参考$style'));
     } else if (goal != null) {
@@ -150,11 +245,9 @@ class PromptBuilder {
     }
 
     sentences.add('请在保持原图整体协调性的基础上完成修改，使结果自然、清晰、真实。');
-
     if (avoid != null) {
-      sentences.add(_sentence('避免出现$avoid'));
+      sentences.add(_sentence('避免出现${_normalizeAvoidContent(avoid)}'));
     }
-
     return sentences.join('');
   }
 
@@ -187,31 +280,15 @@ class PromptBuilder {
     final cta = _clean(ctaText);
     final avoid = _clean(negative);
 
-    if (!_hasAny([
-          purpose,
-          coreTheme,
-          audience,
-          visual,
-          style,
-          colors,
-          layoutText,
-          usage,
-          title,
-          subtitle,
-          cta,
-          avoid,
-        ]) &&
+    if (!_hasAny([purpose, coreTheme, audience, visual, style, colors, layoutText, usage, title, subtitle, cta, avoid]) &&
         !reserveTextArea &&
         !backgroundOnly) {
       return '';
     }
 
     final sentences = <String>[];
-
     final opening = StringBuffer('请生成一张');
-    if (purpose != null) {
-      opening.write('用于$purpose的');
-    }
+    if (purpose != null) opening.write('用于$purpose的');
     opening.write('海报设计图');
     if (audience != null) opening.write('，面向$audience');
     if (coreTheme != null) opening.write('，核心主题是$coreTheme');
@@ -246,21 +323,16 @@ class PromptBuilder {
         sentences.add(_sentence('海报需要围绕$textItems建立清晰的信息层级'));
       }
     }
-
     if (reserveTextArea) {
       sentences.add('请保留清晰的主标题区、副标题区和按钮区，保证版式层级明确、信息阅读顺畅。');
     }
-
     if (backgroundOnly) {
       sentences.add('请不要生成真实文字，只生成具有设计感的海报背景、主视觉和清晰的标题、副标题、按钮留白区域，方便后续叠加真实文案。');
     }
-
     sentences.add('请确保画面重点突出、层次清晰、留白合理、视觉风格统一，适合宣传、推广或商业展示。');
-
     if (avoid != null) {
-      sentences.add(_sentence('避免出现$avoid'));
+      sentences.add(_sentence('避免出现${_normalizeAvoidContent(avoid)}'));
     }
-
     return sentences.join('');
   }
 
@@ -290,9 +362,20 @@ class PromptBuilder {
   static String _sentence(String value) {
     final text = value.trim();
     if (text.isEmpty) return '';
-    if (text.endsWith('。') || text.endsWith('！') || text.endsWith('？')) {
+    if (text.endsWith('。') || text.endsWith('；') || text.endsWith('！') || text.endsWith('？')) {
       return text;
     }
     return '$text。';
+  }
+
+  static String _normalizeAvoidContent(String value) {
+    var text = value.trim();
+    for (final prefix in ['避免出现', '避免', '不要']) {
+      if (text.startsWith(prefix)) {
+        text = text.substring(prefix.length).trim();
+        break;
+      }
+    }
+    return text.replaceFirst(RegExp(r'^[：:，,、\s]+'), '');
   }
 }

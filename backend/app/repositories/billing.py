@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -64,6 +64,9 @@ class BillingRepository:
         balance_after: int,
         related_job_id: uuid.UUID | None = None,
         related_payment_id: uuid.UUID | None = None,
+        related_redeem_code_id: uuid.UUID | None = None,
+        feature_key: str | None = None,
+        credit_cost: int | None = None,
         description: str | None = None,
         idempotency_key: str | None = None,
     ) -> CreditTransaction:
@@ -76,6 +79,9 @@ class BillingRepository:
             balance_after=balance_after,
             related_job_id=related_job_id,
             related_payment_id=related_payment_id,
+            related_redeem_code_id=related_redeem_code_id,
+            feature_key=feature_key,
+            credit_cost=credit_cost,
             description=description,
             idempotency_key=idempotency_key,
         )
@@ -189,6 +195,7 @@ class BillingRepository:
     ) -> Subscription | None:
         """Return the user's currently active subscription, if any."""
         now = datetime.now(timezone.utc)
+        await self.expire_due_subscriptions(user_id=user_id, now=now)
         stmt = select(Subscription).where(
             and_(
                 Subscription.user_id == user_id,
@@ -198,6 +205,28 @@ class BillingRepository:
         ).order_by(Subscription.current_period_end.desc()).limit(1)
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def expire_due_subscriptions(
+        self,
+        *,
+        user_id: uuid.UUID | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Mark active/grace-period subscriptions whose period has ended as expired."""
+        cutoff = now or datetime.now(timezone.utc)
+        stmt = (
+            update(Subscription)
+            .where(
+                Subscription.status.in_(["active", "grace_period"]),
+                Subscription.current_period_end <= cutoff,
+            )
+            .values(status="expired")
+        )
+        if user_id is not None:
+            stmt = stmt.where(Subscription.user_id == user_id)
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(result.rowcount or 0)
 
     async def list_user_subscriptions(
         self, user_id: uuid.UUID

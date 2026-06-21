@@ -5,7 +5,7 @@ Run with: pytest tests/test_image_tasks.py -v
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
@@ -319,10 +319,28 @@ class TestImageTaskConfig:
             text_to_image_task,
             image_to_image_task,
             edit_image_task,
+            expire_due_subscriptions_task,
+            reconcile_stale_jobs_task,
         )
         assert text_to_image_task.name == "app.workers.image_tasks.text_to_image_task"
         assert image_to_image_task.name == "app.workers.image_tasks.image_to_image_task"
         assert edit_image_task.name == "app.workers.image_tasks.edit_image_task"
+        assert expire_due_subscriptions_task.name == "app.workers.image_tasks.expire_due_subscriptions_task"
+        assert reconcile_stale_jobs_task.name == "app.workers.image_tasks.reconcile_stale_jobs_task"
+
+    def test_subscription_expiry_task_is_scheduled(self):
+        from app.workers.celery_app import celery_app
+
+        schedule = celery_app.conf.beat_schedule["expire-due-subscriptions-hourly"]
+        assert schedule["task"] == "app.workers.image_tasks.expire_due_subscriptions_task"
+        assert schedule["schedule"] == 3600.0
+
+    def test_stale_job_reconciliation_task_is_scheduled(self):
+        from app.workers.celery_app import celery_app
+
+        schedule = celery_app.conf.beat_schedule["reconcile-stale-jobs-every-10-minutes"]
+        assert schedule["task"] == "app.workers.image_tasks.reconcile_stale_jobs_task"
+        assert schedule["schedule"] == 600.0
 
     def test_app_exception_error_details_are_preserved(self):
         from fastapi import status
@@ -338,6 +356,69 @@ class TestImageTaskConfig:
 
         assert _task_error_code(exc, "WORKER_TASK_RETRYING") == R2_CONFIG_INVALID
         assert _task_error_message(exc) == "R2 storage config is missing or still using placeholder values: R2_ACCOUNT_ID"
+
+
+class TestStaleJobReconciliation:
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_stale_queued_job_is_failed_and_refunded(self, mock_session_fn):
+        from app.workers.image_tasks import (
+            STALE_JOB_ERROR_CODE,
+            STALE_JOB_ERROR_MESSAGE,
+            reconcile_stale_jobs_task,
+        )
+
+        job = MagicMock()
+        job.id = uuid.uuid4()
+        job.user_id = uuid.uuid4()
+        job.status = "queued"
+        job.created_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        job.queued_at = job.created_at
+        job.started_at = None
+        job.subscription_quota_used = 0
+        job.credits_used = 2
+        job.extra_metadata = {}
+
+        result_proxy = MagicMock()
+        result_proxy.scalars.return_value.all.return_value = [job]
+        session = MagicMock()
+        session.execute.return_value = result_proxy
+        mock_session_fn.return_value = session
+
+        result = reconcile_stale_jobs_task()
+
+        assert result == {"failed": 1, "refunded": 1}
+        assert job.status == "failed"
+        assert job.error_code == STALE_JOB_ERROR_CODE
+        assert job.error_message == STALE_JOB_ERROR_MESSAGE
+        assert job.extra_metadata["refunded"] is True
+        session.commit.assert_called_once()
+
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_stale_processing_job_is_failed(self, mock_session_fn):
+        from app.workers.image_tasks import reconcile_stale_jobs_task
+
+        job = MagicMock()
+        job.id = uuid.uuid4()
+        job.user_id = uuid.uuid4()
+        job.status = "processing"
+        job.created_at = datetime.now(timezone.utc) - timedelta(hours=3)
+        job.queued_at = job.created_at
+        job.started_at = datetime.now(timezone.utc) - timedelta(hours=3)
+        job.subscription_quota_used = 0
+        job.credits_used = 0
+        job.extra_metadata = {}
+
+        result_proxy = MagicMock()
+        result_proxy.scalars.return_value.all.return_value = [job]
+        session = MagicMock()
+        session.execute.return_value = result_proxy
+        mock_session_fn.return_value = session
+
+        result = reconcile_stale_jobs_task()
+
+        assert result == {"failed": 1, "refunded": 0}
+        assert job.status == "failed"
+        session.commit.assert_called_once()
 
 
 # ─── Task behavior via mocking ──────────────────────────────────────────────────
@@ -420,6 +501,46 @@ class TestTextToImageTask:
         assert result["status"] == "succeeded"
         mock_client.generate_text_to_image.assert_called_once()
         mock_upload.assert_called_once()
+        mock_session.commit.assert_called()
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_terminal_job_before_upload_skips_success_write(self, mock_session_fn, mock_client_cls, mock_upload):
+        from app.workers.image_tasks import text_to_image_task
+        from app.modules.ai.openai_client import ImageResult
+
+        active_job = MagicMock()
+        active_job.status = "processing"
+        active_job.id = uuid.uuid4()
+        active_job.user_id = uuid.uuid4()
+        active_job.prompt = "a cat"
+        active_job.negative_prompt = None
+        active_job.image_size = "1024x1024"
+        active_job.quality = "high"
+        active_job.output_format = "png"
+        active_job.result_count = 1
+
+        terminal_job = MagicMock()
+        terminal_job.status = "failed"
+        terminal_job.id = active_job.id
+        terminal_job.user_id = active_job.user_id
+
+        mock_session = MagicMock()
+        mock_session.execute.return_value.scalar_one_or_none.side_effect = [active_job, terminal_job]
+        mock_session_fn.return_value = mock_session
+
+        fake_result = ImageResult(
+            images=[{"bytes": b"fake-png", "mime_type": "image/png"}],
+            usage={},
+            request_id="req-terminal",
+        )
+        mock_client_cls.return_value.generate_text_to_image.return_value = fake_result
+
+        result = text_to_image_task("job-123", prompt="a cat")
+
+        assert result["status"] == "terminal_skip"
+        mock_upload.assert_not_called()
         mock_session.commit.assert_called()
 
     @patch("app.workers.image_tasks.r2_storage")
@@ -591,6 +712,7 @@ class TestEditImageTask:
             self._scalar_result(job),
             self._scalar_result(original),
             self._scalar_result(mask),
+            self._scalar_result(job),
         ]
         mock_session_fn.return_value = mock_session
 
@@ -676,3 +798,96 @@ class TestEditImageTask:
         assert exc_info.value.code == IMAGE_MODEL_DISABLED
         mock_upload.assert_not_called()
         mock_session.rollback.assert_called()
+
+
+class TestOldPhotoRestoreTask:
+    @staticmethod
+    def _scalar_result(value):
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = value
+        return result
+
+    @staticmethod
+    def _scalars_result(values):
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = values
+        return result
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks._download_asset_bytes")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_old_photo_restore_reuses_image_to_image_worker_pipeline(
+        self,
+        mock_session_fn,
+        mock_client_cls,
+        mock_download,
+        mock_upload,
+    ):
+        from app.modules.ai.openai_client import ImageResult
+        from app.workers.image_tasks import image_to_image_task
+
+        job_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        source_asset_id = uuid.uuid4()
+        job = MagicMock()
+        job.id = job_id
+        job.user_id = user_id
+        job.type = "old_photo_restore"
+        job.status = "pending"
+        job.prompt = "请对上传的老照片进行高清修复与自然彩色化处理。"
+        job.negative_prompt = None
+        job.image_size = "1024x1024"
+        job.quality = "high"
+        job.output_format = "png"
+        job.result_count = 1
+        job.openai_request_id = None
+        job.openai_usage = None
+        job.extra_metadata = {"feature_key": "old_photo_restore"}
+
+        source_asset = MagicMock()
+        source_asset.id = source_asset_id
+        source_asset.user_id = user_id
+        source_asset.public_url = f"https://cdn.test/{source_asset_id}.png"
+        source_asset.storage_key = "old-photo.png"
+
+        session = MagicMock()
+        session.execute.side_effect = [
+            self._scalar_result(job),
+            self._scalars_result([source_asset]),
+            self._scalar_result(job),
+        ]
+        mock_session_fn.return_value = session
+        mock_download.return_value = _make_image_bytes()
+
+        fake_result = ImageResult(
+            images=[{"bytes": b"restored", "mime_type": "image/png"}],
+            request_id="req-old-photo",
+            usage={"prompt_tokens": 10},
+            elapsed_ms=123,
+        )
+        mock_client = mock_client_cls.return_value
+        mock_client.generate_image_to_image.return_value = fake_result
+        output_asset = MagicMock()
+        output_asset.id = uuid.uuid4()
+        mock_upload.return_value = [output_asset]
+
+        result = image_to_image_task(
+            str(job_id),
+            [str(source_asset_id)],
+            prompt=job.prompt,
+            image_size="1024x1024",
+            quality="high",
+            output_format="png",
+            result_count=1,
+            reference_strength=1.0,
+        )
+
+        assert result["status"] == "succeeded"
+        assert job.status == "succeeded"
+        call_kwargs = mock_client.generate_image_to_image.call_args.kwargs
+        assert call_kwargs["prompt"] == job.prompt
+        assert call_kwargs["reference_strength"] == 1.0
+        assert call_kwargs["image_size"] == "1024x1024"
+        mock_upload.assert_called_once()
+        session.commit.assert_called_once()

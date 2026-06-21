@@ -261,6 +261,7 @@ class _HistoryJobCardState extends State<_HistoryJobCard> {
     return switch (type) {
       'text_to_image' => 'Text to image',
       'image_to_image' => 'Image to image',
+      'old_photo_restore' => '老照片修复',
       'multi_image_fusion' => 'Fusion',
       'edit_image' => 'Edit',
       _ => type,

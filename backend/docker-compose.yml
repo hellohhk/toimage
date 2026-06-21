@@ -135,19 +135,21 @@ services:
           cpus: "2"
           memory: 2G
 
-  # ── Celery Beat (optional scheduler) ─────────────────────────────────────────
-  # Uncomment to enable periodic tasks (e.g. subscription expiry checks)
-  # beat:
-  #   <<: *app-image
-  #   container_name: image-ai-beat
-  #   command: beat
-  #   environment:
-  #     <<: *app-env
-  #   depends_on:
-  #     redis:
-  #       condition: service_healthy
-  #   deploy:
-  #     replicas: 0  # Disabled by default; set to 1 to enable
+  # ── Celery Beat ──────────────────────────────────────────────────────────────
+  beat:
+    <<: *app-image
+    container_name: image-ai-beat
+    command: beat
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-changeme}@postgres:5432/${POSTGRES_DB:-image_app}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 1
 
   # ── PostgreSQL ─────────────────────────────────────────────────────────────────
   postgres:

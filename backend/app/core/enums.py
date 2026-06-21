@@ -42,6 +42,7 @@ JOB_TYPE_VALUES = (
     "image_to_image",
     "multi_image_fusion",
     "edit_image",
+    "old_photo_restore",
 )
 
 JOB_STATUS_VALUES = (
@@ -79,6 +80,7 @@ CREDIT_TRANSACTION_TYPE_VALUES = (
     "refund",
     "subscription_grant",
     "admin_adjust",
+    "redeem_code",
 )
 
 PAYMENT_PLATFORM_VALUES = (

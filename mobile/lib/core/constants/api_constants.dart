@@ -47,9 +47,13 @@ class ApiConstants {
   static const String dashboardSummary = '$apiVersion/dashboard/summary';
   static const String textToImage = '$apiVersion/jobs/text-to-image';
   static const String imageToImage = '$apiVersion/jobs/image-to-image';
+  static const String oldPhotoRestore =
+      '$apiVersion/jobs/old-photo-restore';
   static const String editImage = '$apiVersion/jobs/edit-image';
   static const String jobs = '$apiVersion/jobs';
   static const String estimateCost = '$apiVersion/jobs/estimate-cost';
+  static const String featureCreditConfigs =
+      '$apiVersion/feature-credit-configs';
 
   // Assets
   static const String uploadUrl = '$apiVersion/assets/upload-url';

@@ -10,6 +10,7 @@ import 'features/create/create_workspace_screen.dart';
 import 'features/history/history_screen.dart';
 import 'features/home/home_screen.dart';
 import 'features/image_edit/image_edit_screen.dart';
+import 'features/old_photo_restore/old_photo_restore_screen.dart';
 import 'features/profile/profile_screen.dart';
 import 'shared/widgets/redesign.dart';
 
@@ -53,6 +54,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             redirect: (context, state) =>
                 switch (state.uri.queryParameters['mode']) {
               'edit_image' => '/image-edit',
+              'old_photo_restore' => '/old-photo-restore',
               'multi_image_fusion' => '/create?mode=text_to_image',
               _ => null,
             },
@@ -64,6 +66,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/image-edit',
             builder: (context, state) => const ImageEditScreen(),
+          ),
+          GoRoute(
+            path: '/old-photo-restore',
+            builder: (context, state) => const OldPhotoRestoreScreen(),
           ),
           GoRoute(
             path: '/billing',
@@ -159,7 +165,9 @@ class _ShellScaffold extends StatelessWidget {
   int _calculateSelectedIndex(BuildContext context) {
     final location = GoRouterState.of(context).matchedLocation;
     if (location == '/') return 0;
-    if (location.startsWith('/create') || location.startsWith('/image-edit')) {
+    if (location.startsWith('/create') ||
+        location.startsWith('/image-edit') ||
+        location.startsWith('/old-photo-restore')) {
       return 1;
     }
     if (location.startsWith('/billing')) return 2;

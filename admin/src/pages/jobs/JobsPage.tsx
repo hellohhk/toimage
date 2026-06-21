@@ -49,6 +49,7 @@ type JobAction = 'retry' | 'cancel' | 'refund';
 const jobTypeOptions = [
   { label: '文生图', value: 'text_to_image' },
   { label: '图生图', value: 'image_to_image' },
+  { label: '老照片修复', value: 'old_photo_restore' },
   { label: 'Multi-image fusion (legacy, disabled)', value: 'multi_image_fusion' },
   { label: '局部编辑', value: 'edit_image' },
 ];

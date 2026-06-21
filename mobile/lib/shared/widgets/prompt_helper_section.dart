@@ -4,12 +4,14 @@ import '../../core/prompt/prompt_builder.dart';
 
 class PromptHelperSection extends StatefulWidget {
   final TextEditingController promptController;
+  final PromptHelperMode mode;
   final bool showImageToImageHelper;
   final ValueChanged<Map<String, dynamic>?>? onPromptBlocksChanged;
 
   const PromptHelperSection({
     super.key,
     required this.promptController,
+    this.mode = PromptHelperMode.general,
     this.showImageToImageHelper = false,
     this.onPromptBlocksChanged,
   });
@@ -19,62 +21,117 @@ class PromptHelperSection extends StatefulWidget {
 }
 
 class _PromptHelperSectionState extends State<PromptHelperSection> {
-  late PromptHelperMode _mode;
-
-  final _generalSubjectCtrl = TextEditingController();
-  final _generalActionStateCtrl = TextEditingController();
-  final _generalSceneCtrl = TextEditingController();
-  final _generalStyleCtrl = TextEditingController();
-  final _generalLightingCtrl = TextEditingController();
-  final _generalCameraCtrl = TextEditingController();
-  final _generalColorMoodCtrl = TextEditingController();
-  final _generalDetailsCtrl = TextEditingController();
-  final _generalQualityCtrl = TextEditingController();
+  final _subjectCtrl = TextEditingController();
+  final _sceneCtrl = TextEditingController();
+  final _styleCtrl = TextEditingController();
+  final _compositionCtrl = TextEditingController();
+  final _lightingMoodCtrl = TextEditingController();
   final _generalNegativeCtrl = TextEditingController();
 
-  final _imageEditGoalCtrl = TextEditingController();
-  final _imageKeepUnchangedCtrl = TextEditingController();
-  final _imageChangeTargetCtrl = TextEditingController();
-  final _imageReferenceStyleCtrl = TextEditingController();
-  final _imageSceneChangeCtrl = TextEditingController();
-  final _imageLightingChangeCtrl = TextEditingController();
-  final _imageDetailsCtrl = TextEditingController();
-  final _imageSimilarityCtrl = TextEditingController();
-  final _imageNegativeCtrl = TextEditingController();
+  final _editGoalCtrl = TextEditingController();
+  final _keepUnchangedCtrl = TextEditingController();
+  final _blendModeCtrl = TextEditingController();
+  final _editStrengthCtrl = TextEditingController();
+  final _editNegativeCtrl = TextEditingController();
 
   final _posterPurposeCtrl = TextEditingController();
-  final _posterThemeCtrl = TextEditingController();
-  final _posterAudienceCtrl = TextEditingController();
-  final _posterMainVisualCtrl = TextEditingController();
-  final _posterStyleCtrl = TextEditingController();
-  final _posterColorSchemeCtrl = TextEditingController();
-  final _posterLayoutCtrl = TextEditingController();
-  final _posterAspectRatioCtrl = TextEditingController();
-  final _posterHeadlineCtrl = TextEditingController();
-  final _posterSubheadlineCtrl = TextEditingController();
-  final _posterCtaCtrl = TextEditingController();
+  final _mainVisualCtrl = TextEditingController();
+  final _headlineCtrl = TextEditingController();
+  final _styleColorCtrl = TextEditingController();
+  final _layoutCtrl = TextEditingController();
   final _posterNegativeCtrl = TextEditingController();
 
-  bool _posterReserveTextArea = false;
-  bool _posterBackgroundOnly = false;
+  static const _stylePresets = [
+    '写实摄影风格',
+    '动漫插画风格',
+    '赛博朋克风格',
+    '油画风格',
+    '水彩插画风格',
+    '3D 渲染风格',
+    '商业海报设计风格',
+    '极简高级风格',
+    '国风插画风格',
+    '电影感风格',
+  ];
+
+  static const _compositionPresets = [
+    '居中构图',
+    '特写镜头',
+    '半身构图',
+    '全身构图',
+    '对称构图',
+    '俯视角',
+    '低角度仰拍',
+    '主体位于画面左侧，右侧留白',
+    '主体位于画面中央，背景简洁',
+    '海报式构图，预留文字区域',
+  ];
+
+  static const _lightingMoodPresets = [
+    '柔和自然光，温暖氛围',
+    '电影感灯光，高级质感',
+    '霓虹灯光，未来科技感',
+    '清晨阳光，清新明亮',
+    '暖色调，温馨舒适',
+    '冷色调，安静高级',
+    '暗调氛围，神秘感',
+    '梦幻光影，唯美氛围',
+    '高对比光影，视觉冲击强',
+    '干净明亮，商业产品摄影感',
+  ];
+
+  static const _editBlendPresets = [
+    '与原图自然融合',
+    '保持原图光影一致',
+    '保持原图材质和纹理一致',
+    '保持真实摄影质感',
+    '保持动漫插画质感',
+    '边缘过渡自然，不留明显编辑痕迹',
+    '与周围环境颜色协调',
+    '保持原图风格不变',
+  ];
+
+  static const _editStrengthPresets = [
+    '轻微调整，尽量保留原图细节',
+    '中等修改，保持整体自然',
+    '明显修改，但不要影响未选中区域',
+    '只修改选中区域，其它区域完全不变',
+  ];
+
+  static const _posterStyleColorPresets = [
+    '科技感风格，蓝紫渐变配色',
+    '简洁高级风格，黑白灰配色',
+    '商业促销风格，红金配色',
+    '清新自然风格，绿色系配色',
+    '可爱插画风格，粉色系配色',
+    '轻奢质感风格，黑金配色',
+    '国潮风格，红色与金色配色',
+    '极简留白风格，莫兰迪色系',
+    '赛博朋克风格，霓虹蓝紫配色',
+    '电商活动风格，高对比醒目配色',
+  ];
+
+  static const _posterLayoutPresets = [
+    '上方标题，下方主视觉',
+    '左侧主视觉，右侧文字区域',
+    '中心主体构图，四周留白',
+    '顶部预留大标题区域',
+    '底部预留按钮和活动信息区域',
+    '大面积留白，适合后期添加文字',
+    '电商促销布局，突出产品和优惠信息',
+    '社交媒体封面布局，标题醒目',
+    '对称构图，信息层级清晰',
+    '海报式构图，文字区域清晰可读',
+  ];
+
+  PromptHelperMode get _mode =>
+      widget.showImageToImageHelper ? PromptHelperMode.general : widget.mode;
 
   @override
   void initState() {
     super.initState();
-    _mode = widget.showImageToImageHelper
-        ? PromptHelperMode.imageToImage
-        : PromptHelperMode.general;
     for (final controller in _allControllers) {
       controller.addListener(_notifyPromptBlocksChanged);
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant PromptHelperSection oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.showImageToImageHelper &&
-        _mode == PromptHelperMode.imageToImage) {
-      _mode = PromptHelperMode.general;
     }
   }
 
@@ -88,38 +145,50 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
   }
 
   List<TextEditingController> get _allControllers => [
-        _generalSubjectCtrl,
-        _generalActionStateCtrl,
-        _generalSceneCtrl,
-        _generalStyleCtrl,
-        _generalLightingCtrl,
-        _generalCameraCtrl,
-        _generalColorMoodCtrl,
-        _generalDetailsCtrl,
-        _generalQualityCtrl,
+        _subjectCtrl,
+        _sceneCtrl,
+        _styleCtrl,
+        _compositionCtrl,
+        _lightingMoodCtrl,
         _generalNegativeCtrl,
-        _imageEditGoalCtrl,
-        _imageKeepUnchangedCtrl,
-        _imageChangeTargetCtrl,
-        _imageReferenceStyleCtrl,
-        _imageSceneChangeCtrl,
-        _imageLightingChangeCtrl,
-        _imageDetailsCtrl,
-        _imageSimilarityCtrl,
-        _imageNegativeCtrl,
+        _editGoalCtrl,
+        _keepUnchangedCtrl,
+        _blendModeCtrl,
+        _editStrengthCtrl,
+        _editNegativeCtrl,
         _posterPurposeCtrl,
-        _posterThemeCtrl,
-        _posterAudienceCtrl,
-        _posterMainVisualCtrl,
-        _posterStyleCtrl,
-        _posterColorSchemeCtrl,
-        _posterLayoutCtrl,
-        _posterAspectRatioCtrl,
-        _posterHeadlineCtrl,
-        _posterSubheadlineCtrl,
-        _posterCtaCtrl,
+        _mainVisualCtrl,
+        _headlineCtrl,
+        _styleColorCtrl,
+        _layoutCtrl,
         _posterNegativeCtrl,
       ];
+
+  List<TextEditingController> get _activeControllers => switch (_mode) {
+        PromptHelperMode.editImage => [
+            _editGoalCtrl,
+            _keepUnchangedCtrl,
+            _blendModeCtrl,
+            _editStrengthCtrl,
+            _editNegativeCtrl,
+          ],
+        PromptHelperMode.poster => [
+            _posterPurposeCtrl,
+            _mainVisualCtrl,
+            _headlineCtrl,
+            _styleColorCtrl,
+            _layoutCtrl,
+            _posterNegativeCtrl,
+          ],
+        _ => [
+            _subjectCtrl,
+            _sceneCtrl,
+            _styleCtrl,
+            _compositionCtrl,
+            _lightingMoodCtrl,
+            _generalNegativeCtrl,
+          ],
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -150,147 +219,139 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
           ),
         ),
         subtitle: Text(
-          '只在点击生成或追加时更新主提示词',
+          _subtitle,
           style: theme.textTheme.bodySmall,
         ),
         children: [
-          _buildModeSelector(theme),
-          const SizedBox(height: 12),
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 160),
-            child: switch (_mode) {
-              PromptHelperMode.general => _buildGeneralFields(),
-              PromptHelperMode.poster => _buildPosterFields(),
-              PromptHelperMode.imageToImage => _buildImageToImageFields(),
-            },
-          ),
+          _buildFields(),
           const SizedBox(height: 14),
-          _buildActions(theme),
+          _buildActions(),
         ],
       ),
     );
   }
 
-  Widget _buildModeSelector(ThemeData theme) {
-    final modes = <PromptHelperMode>[
-      PromptHelperMode.general,
-      PromptHelperMode.poster,
-      if (widget.showImageToImageHelper) PromptHelperMode.imageToImage,
+  String get _subtitle => switch (_mode) {
+        PromptHelperMode.editImage => '只描述选中区域怎么改，未选中区域会保持不变',
+        PromptHelperMode.poster => '填写海报主题、主视觉、标题、风格和版式',
+        _ => '填写几个关键词，点击生成或追加时再更新主提示词',
+      };
+
+  Widget _buildFields() {
+    return Column(
+      key: ValueKey('prompt-helper-${_mode.name}'),
+      children: switch (_mode) {
+        PromptHelperMode.editImage => _buildEditFields(),
+        PromptHelperMode.poster => _buildPosterFields(),
+        _ => _buildGeneralFields(),
+      },
+    );
+  }
+
+  List<Widget> _buildGeneralFields() {
+    return [
+      _PromptField(
+        controller: _subjectCtrl,
+        label: '主体',
+        hintText: '例如：一位穿白色连衣裙的年轻女性 / 一只可爱的橘猫 / 一辆未来感跑车',
+      ),
+      _PromptField(
+        controller: _sceneCtrl,
+        label: '场景',
+        hintText: '例如：在清晨的花园中 / 在雨夜的东京街头 / 在简洁的白色摄影棚里',
+      ),
+      _PresetPromptField(
+        controller: _styleCtrl,
+        label: '风格',
+        presets: _stylePresets,
+      ),
+      _PresetPromptField(
+        controller: _compositionCtrl,
+        label: '构图',
+        presets: _compositionPresets,
+      ),
+      _PresetPromptField(
+        controller: _lightingMoodCtrl,
+        label: '光影氛围',
+        presets: _lightingMoodPresets,
+      ),
+      _PromptField(
+        controller: _generalNegativeCtrl,
+        label: '避免内容',
+        hintText: '例如：避免模糊、低清晰度、手部变形、多余文字、水印、logo',
+        maxLines: 2,
+      ),
     ];
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          for (final mode in modes)
-            ChoiceChip(
-              label: Text(_modeLabel(mode)),
-              avatar: Icon(_modeIcon(mode), size: 16),
-              selected: _mode == mode,
-              onSelected: (_) => setState(() => _mode = mode),
-              selectedColor: theme.colorScheme.primaryContainer,
-              labelStyle: TextStyle(
-                color: _mode == mode
-                    ? theme.colorScheme.onPrimaryContainer
-                    : theme.colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-        ],
+  }
+
+  List<Widget> _buildEditFields() {
+    return [
+      _PromptField(
+        controller: _editGoalCtrl,
+        label: '编辑目标',
+        hintText: '例如：把选中区域改成白色长发 / 把天空改成晚霞 / 把衣服换成黑色西装',
       ),
-    );
+      _PromptField(
+        controller: _keepUnchangedCtrl,
+        label: '保持不变',
+        hintText: '例如：保持人物五官、表情、姿势、服装、背景、光影和整体构图不变',
+      ),
+      _PresetPromptField(
+        controller: _blendModeCtrl,
+        label: '融合方式',
+        presets: _editBlendPresets,
+      ),
+      _PresetPromptField(
+        controller: _editStrengthCtrl,
+        label: '编辑强度',
+        presets: _editStrengthPresets,
+      ),
+      _PromptField(
+        controller: _editNegativeCtrl,
+        label: '避免内容',
+        hintText: '例如：避免改变未选中区域、避免脸部变形、避免边缘突兀、避免模糊、避免多余物体',
+        maxLines: 2,
+      ),
+    ];
   }
 
-  Widget _buildGeneralFields() {
-    return Column(
-      key: const ValueKey('general-helper'),
-      children: [
-        _PromptField(controller: _generalSubjectCtrl, label: '主体'),
-        _PromptField(controller: _generalActionStateCtrl, label: '动作 / 状态'),
-        _PromptField(controller: _generalSceneCtrl, label: '场景'),
-        _PromptField(controller: _generalStyleCtrl, label: '风格'),
-        _PromptField(controller: _generalLightingCtrl, label: '光线'),
-        _PromptField(controller: _generalCameraCtrl, label: '镜头 / 构图'),
-        _PromptField(controller: _generalColorMoodCtrl, label: '色彩氛围'),
-        _PromptField(
-            controller: _generalDetailsCtrl, label: '细节要求', maxLines: 2),
-        _PromptField(controller: _generalQualityCtrl, label: '画质要求'),
-        _PromptField(
-          controller: _generalNegativeCtrl,
-          label: '负面 / 避免内容',
-          maxLines: 2,
-        ),
-      ],
-    );
+  List<Widget> _buildPosterFields() {
+    return [
+      _PromptField(
+        controller: _posterPurposeCtrl,
+        label: '海报主题 / 用途',
+        hintText: '例如：咖啡店新品促销 / AI 生图工具宣传 / 618 电商活动 / 课程招生海报',
+      ),
+      _PromptField(
+        controller: _mainVisualCtrl,
+        label: '主视觉',
+        hintText: '例如：一杯高级感冰咖啡 / 一台展示 AI 生图界面的手机 / 一个未来科技感机器人',
+      ),
+      _PromptField(
+        controller: _headlineCtrl,
+        label: '标题文案',
+        hintText: '例如：新品上市 / 限时优惠 / AI 创意生成 / 一句话生成高质量图片',
+      ),
+      _PresetPromptField(
+        controller: _styleColorCtrl,
+        label: '风格配色',
+        presets: _posterStyleColorPresets,
+      ),
+      _PresetPromptField(
+        controller: _layoutCtrl,
+        label: '版式布局',
+        presets: _posterLayoutPresets,
+      ),
+      _PromptField(
+        controller: _posterNegativeCtrl,
+        label: '避免内容',
+        hintText: '例如：避免文字乱码、排版混乱、主体遮挡文字区域、低清晰度、水印、logo',
+        maxLines: 2,
+      ),
+    ];
   }
 
-  Widget _buildImageToImageFields() {
-    return Column(
-      key: const ValueKey('image-to-image-helper'),
-      children: [
-        _PromptField(controller: _imageEditGoalCtrl, label: '编辑目标'),
-        _PromptField(controller: _imageKeepUnchangedCtrl, label: '保留内容'),
-        _PromptField(controller: _imageChangeTargetCtrl, label: '修改内容'),
-        _PromptField(controller: _imageReferenceStyleCtrl, label: '参考风格'),
-        _PromptField(controller: _imageSceneChangeCtrl, label: '场景变化'),
-        _PromptField(controller: _imageLightingChangeCtrl, label: '光线变化'),
-        _PromptField(controller: _imageDetailsCtrl, label: '细节要求', maxLines: 2),
-        _PromptField(controller: _imageSimilarityCtrl, label: '相似度要求'),
-        _PromptField(
-          controller: _imageNegativeCtrl,
-          label: '负面 / 避免内容',
-          maxLines: 2,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildPosterFields() {
-    return Column(
-      key: const ValueKey('poster-helper'),
-      children: [
-        _PromptField(controller: _posterPurposeCtrl, label: '海报用途'),
-        _PromptField(controller: _posterThemeCtrl, label: '主题 / 核心卖点'),
-        _PromptField(controller: _posterAudienceCtrl, label: '目标用户'),
-        _PromptField(controller: _posterMainVisualCtrl, label: '主视觉内容'),
-        _PromptField(controller: _posterStyleCtrl, label: '海报风格'),
-        _PromptField(controller: _posterColorSchemeCtrl, label: '配色方案'),
-        _PromptField(controller: _posterLayoutCtrl, label: '版式布局', maxLines: 2),
-        _PromptField(controller: _posterAspectRatioCtrl, label: '比例 / 使用场景'),
-        _PromptField(controller: _posterHeadlineCtrl, label: '主标题'),
-        _PromptField(controller: _posterSubheadlineCtrl, label: '副标题'),
-        _PromptField(controller: _posterCtaCtrl, label: 'CTA 文案'),
-        SwitchListTile.adaptive(
-          value: _posterReserveTextArea,
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          title: const Text('预留文字区域'),
-          onChanged: (value) => setState(() {
-            _posterReserveTextArea = value;
-            _notifyPromptBlocksChanged();
-          }),
-        ),
-        SwitchListTile.adaptive(
-          value: _posterBackgroundOnly,
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          title: const Text('无文字海报背景'),
-          onChanged: (value) => setState(() {
-            _posterBackgroundOnly = value;
-            _notifyPromptBlocksChanged();
-          }),
-        ),
-        _PromptField(
-          controller: _posterNegativeCtrl,
-          label: '负面 / 避免内容',
-          maxLines: 2,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildActions(ThemeData theme) {
+  Widget _buildActions() {
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -338,13 +399,9 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
   }
 
   void _clearHelperFields() {
-    for (final controller in _allControllers) {
+    for (final controller in _activeControllers) {
       controller.clear();
     }
-    setState(() {
-      _posterReserveTextArea = false;
-      _posterBackgroundOnly = false;
-    });
     _notifyPromptBlocksChanged();
   }
 
@@ -364,44 +421,28 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
 
   String _buildPrompt() {
     return switch (_mode) {
-      PromptHelperMode.general => PromptBuilder.general(
-          subject: _generalSubjectCtrl.text,
-          actionState: _generalActionStateCtrl.text,
-          scene: _generalSceneCtrl.text,
-          style: _generalStyleCtrl.text,
-          lighting: _generalLightingCtrl.text,
-          cameraComposition: _generalCameraCtrl.text,
-          colorMood: _generalColorMoodCtrl.text,
-          details: _generalDetailsCtrl.text,
-          quality: _generalQualityCtrl.text,
-          negative: _generalNegativeCtrl.text,
+      PromptHelperMode.editImage => PromptBuilder.editImage(
+          editGoal: _editGoalCtrl.text,
+          keepUnchanged: _keepUnchangedCtrl.text,
+          blendMode: _blendModeCtrl.text,
+          editStrength: _editStrengthCtrl.text,
+          negative: _editNegativeCtrl.text,
         ),
-      PromptHelperMode.imageToImage => PromptBuilder.imageToImage(
-          editGoal: _imageEditGoalCtrl.text,
-          keepUnchanged: _imageKeepUnchangedCtrl.text,
-          changeTarget: _imageChangeTargetCtrl.text,
-          referenceStyle: _imageReferenceStyleCtrl.text,
-          sceneChange: _imageSceneChangeCtrl.text,
-          lightingChange: _imageLightingChangeCtrl.text,
-          details: _imageDetailsCtrl.text,
-          similarityRequirement: _imageSimilarityCtrl.text,
-          negative: _imageNegativeCtrl.text,
-        ),
-      PromptHelperMode.poster => PromptBuilder.poster(
+      PromptHelperMode.poster => PromptBuilder.posterDesign(
           posterPurpose: _posterPurposeCtrl.text,
-          theme: _posterThemeCtrl.text,
-          targetAudience: _posterAudienceCtrl.text,
-          mainVisual: _posterMainVisualCtrl.text,
-          posterStyle: _posterStyleCtrl.text,
-          colorScheme: _posterColorSchemeCtrl.text,
-          layout: _posterLayoutCtrl.text,
-          aspectRatioUsage: _posterAspectRatioCtrl.text,
-          headline: _posterHeadlineCtrl.text,
-          subheadline: _posterSubheadlineCtrl.text,
-          ctaText: _posterCtaCtrl.text,
-          reserveTextArea: _posterReserveTextArea,
-          backgroundOnly: _posterBackgroundOnly,
+          mainVisual: _mainVisualCtrl.text,
+          headline: _headlineCtrl.text,
+          styleColor: _styleColorCtrl.text,
+          layout: _layoutCtrl.text,
           negative: _posterNegativeCtrl.text,
+        ),
+      _ => PromptBuilder.simple(
+          subject: _subjectCtrl.text,
+          scene: _sceneCtrl.text,
+          style: _styleCtrl.text,
+          composition: _compositionCtrl.text,
+          lightingMood: _lightingMoodCtrl.text,
+          negative: _generalNegativeCtrl.text,
         ),
     };
   }
@@ -411,64 +452,49 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
   }
 
   Map<String, dynamic>? _buildPromptBlocks() {
-    final general = _compact({
-      'subject': _generalSubjectCtrl.text,
-      'action_state': _generalActionStateCtrl.text,
-      'scene': _generalSceneCtrl.text,
-      'style': _generalStyleCtrl.text,
-      'lighting': _generalLightingCtrl.text,
-      'camera_composition': _generalCameraCtrl.text,
-      'color_mood': _generalColorMoodCtrl.text,
-      'details': _generalDetailsCtrl.text,
-      'quality': _generalQualityCtrl.text,
-      'negative': _generalNegativeCtrl.text,
-    });
-    final imageToImage = widget.showImageToImageHelper
-        ? _compact({
-            'edit_goal': _imageEditGoalCtrl.text,
-            'keep_unchanged': _imageKeepUnchangedCtrl.text,
-            'change_target': _imageChangeTargetCtrl.text,
-            'reference_style': _imageReferenceStyleCtrl.text,
-            'scene_change': _imageSceneChangeCtrl.text,
-            'lighting_change': _imageLightingChangeCtrl.text,
-            'details': _imageDetailsCtrl.text,
-            'similarity_requirement': _imageSimilarityCtrl.text,
-            'negative': _imageNegativeCtrl.text,
-          })
-        : const <String, dynamic>{};
-    final poster = _compact({
-      'poster_purpose': _posterPurposeCtrl.text,
-      'theme': _posterThemeCtrl.text,
-      'target_audience': _posterAudienceCtrl.text,
-      'main_visual': _posterMainVisualCtrl.text,
-      'poster_style': _posterStyleCtrl.text,
-      'color_scheme': _posterColorSchemeCtrl.text,
-      'layout': _posterLayoutCtrl.text,
-      'aspect_ratio_usage': _posterAspectRatioCtrl.text,
-      'headline': _posterHeadlineCtrl.text,
-      'subheadline': _posterSubheadlineCtrl.text,
-      'cta_text': _posterCtaCtrl.text,
-      if (_posterReserveTextArea) 'reserve_text_area': true,
-      if (_posterBackgroundOnly) 'background_only': true,
-      'negative': _posterNegativeCtrl.text,
-    });
+    final Map<String, String> rawFields;
+    final String blockKey;
+    switch (_mode) {
+      case PromptHelperMode.editImage:
+        blockKey = 'edit_image';
+        rawFields = {
+          'edit_goal': _editGoalCtrl.text,
+          'keep_unchanged': _keepUnchangedCtrl.text,
+          'blend_mode': _blendModeCtrl.text,
+          'edit_strength': _editStrengthCtrl.text,
+          'negative': _editNegativeCtrl.text,
+        };
+      case PromptHelperMode.poster:
+        blockKey = 'poster';
+        rawFields = {
+          'poster_purpose': _posterPurposeCtrl.text,
+          'main_visual': _mainVisualCtrl.text,
+          'headline': _headlineCtrl.text,
+          'style_color': _styleColorCtrl.text,
+          'layout': _layoutCtrl.text,
+          'negative': _posterNegativeCtrl.text,
+        };
+      default:
+        blockKey = widget.showImageToImageHelper ? 'image_to_image' : 'general';
+        rawFields = {
+          'subject': _subjectCtrl.text,
+          'scene': _sceneCtrl.text,
+          'style': _styleCtrl.text,
+          'composition': _compositionCtrl.text,
+          'lighting_mood': _lightingMoodCtrl.text,
+          'negative': _generalNegativeCtrl.text,
+        };
+    }
 
-    final blocks = <String, dynamic>{
-      if (general.isNotEmpty) 'general': general,
-      if (imageToImage.isNotEmpty) 'image_to_image': imageToImage,
-      if (poster.isNotEmpty) 'poster': poster,
-    };
-    return blocks.isEmpty ? null : blocks;
+    final fields = _compact(rawFields);
+    if (fields.isEmpty) return null;
+    return {blockKey: fields};
   }
 
-  Map<String, dynamic> _compact(Map<String, dynamic> values) {
+  Map<String, dynamic> _compact(Map<String, String> values) {
     return {
       for (final entry in values.entries)
-        if (entry.value is bool ||
-            (entry.value is String && _clean(entry.value as String) != null))
-          entry.key: entry.value is String
-              ? _clean(entry.value as String)
-              : entry.value,
+        if (_clean(entry.value) != null) entry.key: _clean(entry.value),
     };
   }
 
@@ -476,37 +502,26 @@ class _PromptHelperSectionState extends State<PromptHelperSection> {
     final text = value.trim();
     return text.isEmpty ? null : text;
   }
-
-  String _modeLabel(PromptHelperMode mode) {
-    return switch (mode) {
-      PromptHelperMode.general => '通用图像',
-      PromptHelperMode.poster => '海报设计',
-      PromptHelperMode.imageToImage => '图生图',
-    };
-  }
-
-  IconData _modeIcon(PromptHelperMode mode) {
-    return switch (mode) {
-      PromptHelperMode.general => Icons.landscape_rounded,
-      PromptHelperMode.poster => Icons.campaign_rounded,
-      PromptHelperMode.imageToImage => Icons.image_search_rounded,
-    };
-  }
 }
 
 class _PromptField extends StatelessWidget {
   final TextEditingController controller;
   final String label;
+  final String? hintText;
   final int maxLines;
+  final Widget? suffixIcon;
 
   const _PromptField({
     required this.controller,
     required this.label,
+    this.hintText,
     this.maxLines = 1,
+    this.suffixIcon,
   });
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
@@ -516,8 +531,48 @@ class _PromptField extends StatelessWidget {
         textCapitalization: TextCapitalization.sentences,
         decoration: InputDecoration(
           labelText: label,
+          hintText: hintText,
+          hintStyle: TextStyle(
+            color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.42),
+          ),
+          suffixIcon: suffixIcon,
           isDense: true,
         ),
+      ),
+    );
+  }
+}
+
+class _PresetPromptField extends StatelessWidget {
+  final TextEditingController controller;
+  final String label;
+  final List<String> presets;
+
+  const _PresetPromptField({
+    required this.controller,
+    required this.label,
+    required this.presets,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return _PromptField(
+      controller: controller,
+      label: label,
+      suffixIcon: PopupMenuButton<String>(
+        tooltip: '选择$label预设',
+        icon: const Icon(Icons.expand_more_rounded),
+        onSelected: (value) {
+          controller.text = value;
+          controller.selection = TextSelection.collapsed(offset: value.length);
+        },
+        itemBuilder: (context) => [
+          for (final preset in presets)
+            PopupMenuItem<String>(
+              value: preset,
+              child: Text(preset),
+            ),
+        ],
       ),
     );
   }

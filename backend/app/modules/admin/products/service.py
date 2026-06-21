@@ -10,6 +10,7 @@ from app.modules.admin.audit.service import AdminAuditService
 from app.modules.admin.models import AdminUser
 from app.modules.admin.products.schemas import (
     AdminProductCreateRequest,
+    AdminProductDeleteResponse,
     AdminProductListFilter,
     AdminProductListResponse,
     AdminProductPayload,
@@ -18,10 +19,13 @@ from app.modules.admin.products.schemas import (
     Pagination,
 )
 from app.modules.billing.models import Product
+from app.modules.billing.models import Subscription
+from app.modules.payments.models import Payment
 
 PRODUCT_NOT_FOUND = "PRODUCT_NOT_FOUND"
 PRODUCT_DUPLICATE = "PRODUCT_DUPLICATE"
 PRODUCT_INVALID_GRANT = "PRODUCT_INVALID_GRANT"
+PRODUCT_IN_USE = "PRODUCT_IN_USE"
 
 
 class AdminProductService:
@@ -142,6 +146,32 @@ class AdminProductService:
     ) -> AdminProductResponse:
         return await self._set_active(product_id=product_id, active=False, admin=admin, request=request)
 
+    async def delete_product(
+        self,
+        *,
+        product_id: uuid.UUID,
+        admin: AdminUser,
+        request: Request | None = None,
+    ) -> AdminProductDeleteResponse:
+        product = await self._get_product_or_404(product_id)
+        before = self._product_payload(product).model_dump()
+        await self._ensure_not_in_use(product)
+
+        await self.session.delete(product)
+        await self.session.flush()
+
+        await AdminAuditService(self.session).log_action(
+            admin_user_id=admin.id,
+            action="product.delete",
+            target_type="product",
+            target_id=product.id,
+            before_data={"product": before},
+            after_data=None,
+            metadata={"delete_strategy": "physical", "guard": "no_payments_or_subscriptions"},
+            request=request,
+        )
+        return AdminProductDeleteResponse(product=AdminProductPayload(**before))
+
     async def _set_active(
         self,
         *,
@@ -191,6 +221,39 @@ class AdminProductService:
             raise AppException(
                 PRODUCT_DUPLICATE,
                 "product_id already exists on this platform",
+                status.HTTP_409_CONFLICT,
+            )
+
+    async def _ensure_not_in_use(self, product: Product) -> None:
+        payment_stmt = (
+            select(Payment.id)
+            .where(
+                Payment.platform == product.platform,
+                Payment.product_id == product.product_id,
+            )
+            .limit(1)
+        )
+        payment_result = await self.session.execute(payment_stmt)
+        if payment_result.scalar_one_or_none() is not None:
+            raise AppException(
+                PRODUCT_IN_USE,
+                "Product has payment history and cannot be deleted. Disable it instead.",
+                status.HTTP_409_CONFLICT,
+            )
+
+        subscription_stmt = (
+            select(Subscription.id)
+            .where(
+                Subscription.platform == product.platform,
+                Subscription.product_id == product.product_id,
+            )
+            .limit(1)
+        )
+        subscription_result = await self.session.execute(subscription_stmt)
+        if subscription_result.scalar_one_or_none() is not None:
+            raise AppException(
+                PRODUCT_IN_USE,
+                "Product has subscription history and cannot be deleted. Disable it instead.",
                 status.HTTP_409_CONFLICT,
             )
 

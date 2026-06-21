@@ -25,12 +25,24 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_acks_late=True,
     task_reject_on_worker_lost=True,
+    beat_schedule={
+        "expire-due-subscriptions-hourly": {
+            "task": "app.workers.image_tasks.expire_due_subscriptions_task",
+            "schedule": 3600.0,
+        },
+        "reconcile-stale-jobs-every-10-minutes": {
+            "task": "app.workers.image_tasks.reconcile_stale_jobs_task",
+            "schedule": 600.0,
+        },
+    },
 )
 
 celery_app.conf.task_routes = {
     "app.workers.image_tasks.text_to_image_task": {"queue": "image_generation"},
     "app.workers.image_tasks.image_to_image_task": {"queue": "image_generation"},
     "app.workers.image_tasks.edit_image_task": {"queue": "image_generation"},
+    "app.workers.image_tasks.expire_due_subscriptions_task": {"queue": "celery"},
+    "app.workers.image_tasks.reconcile_stale_jobs_task": {"queue": "celery"},
 }
 
 if __name__ == "__main__":

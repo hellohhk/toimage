@@ -72,6 +72,21 @@ async def update_product(
     return success(result.model_dump())
 
 
+@router.delete("/{id}")
+async def delete_product(
+    id: uuid.UUID,
+    request: Request,
+    current_admin: AdminUser = Depends(require_admin_permission("products:delete")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    result = await AdminProductService(session).delete_product(
+        product_id=id,
+        admin=current_admin,
+        request=request,
+    )
+    return success(result.model_dump())
+
+
 @router.post("/{id}/enable")
 async def enable_product(
     id: uuid.UUID,

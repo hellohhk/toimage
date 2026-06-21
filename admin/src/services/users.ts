@@ -85,6 +85,7 @@ export interface AdminCreditTransactionItem {
   balance_after: number;
   related_job_id: string | null;
   related_payment_id: string | null;
+  related_redeem_code_id?: string | null;
   description: string | null;
   created_at: string;
 }

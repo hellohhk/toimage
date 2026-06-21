@@ -20,6 +20,7 @@ from app.modules.admin.subscriptions.schemas import (
 from app.modules.billing.models import Subscription
 from app.modules.payments.models import Payment
 from app.modules.users.models import User
+from app.repositories.billing import BillingRepository
 
 SUBSCRIPTION_NOT_FOUND = "SUBSCRIPTION_NOT_FOUND"
 
@@ -29,6 +30,7 @@ class AdminSubscriptionService:
         self.session = session
 
     async def list_subscriptions(self, filters: AdminSubscriptionListFilter) -> AdminSubscriptionListResponse:
+        await BillingRepository(self.session).expire_due_subscriptions()
         base_stmt = select(Subscription, User.email.label("user_email")).outerjoin(User, User.id == Subscription.user_id)
         base_stmt = self._apply_filters(base_stmt, filters)
 
@@ -50,6 +52,7 @@ class AdminSubscriptionService:
         )
 
     async def get_subscription_detail(self, subscription_id: uuid.UUID) -> AdminSubscriptionDetailResponse:
+        await BillingRepository(self.session).expire_due_subscriptions()
         subscription = await self._get_subscription_or_404(subscription_id)
         payments = await self._list_related_payments(subscription)
         return AdminSubscriptionDetailResponse(

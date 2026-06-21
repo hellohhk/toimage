@@ -61,6 +61,11 @@ const toListParams = (
   page_size: pageSize,
 });
 
+const toUpdatePayload = (values: ProductFormValues) => {
+  const { platform: _platform, ...payload } = values;
+  return payload;
+};
+
 const typeTag = (type: string) => type === 'subscription' ? <Tag color="blue">订阅套餐</Tag> : <Tag color="green">积分包</Tag>;
 const activeTag = (active: boolean) => active ? <Tag color="green">启用</Tag> : <Tag color="red">禁用</Tag>;
 
@@ -134,7 +139,7 @@ export default function ProductsPage() {
     setSubmitting(true);
     try {
       if (editingProduct) {
-        await productsService.update(editingProduct.id, values);
+        await productsService.update(editingProduct.id, toUpdatePayload(values));
         message.success('商品已更新');
       } else {
         await productsService.create(values);
@@ -161,6 +166,26 @@ export default function ProductsPage() {
           if (action === 'enable') await productsService.enable(product.id);
           if (action === 'disable') await productsService.disable(product.id);
           message.success(`${label}成功`);
+          await loadProducts();
+        } finally {
+          setActionSubmitting(false);
+        }
+      },
+    });
+  };
+
+  const submitDelete = (product: AdminProductPayload) => {
+    Modal.confirm({
+      title: '确认删除商品',
+      content: `即将删除商品 ${product.name}。已有订单或订阅引用的商品不能删除，请改用禁用。`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        setActionSubmitting(true);
+        try {
+          await productsService.remove(product.id);
+          message.success('删除成功');
           await loadProducts();
         } finally {
           setActionSubmitting(false);
@@ -200,7 +225,7 @@ export default function ProductsPage() {
       title: '操作',
       key: 'actions',
       fixed: 'right',
-      width: 180,
+      width: 220,
       render: (_, record) => (
         <Space size={8} wrap>
           <Permission permission="products:update">
@@ -219,6 +244,11 @@ export default function ProductsPage() {
               </Button>
             </Permission>
           )}
+          <Permission permission="products:delete">
+            <Button danger type="link" size="small" loading={actionSubmitting} onClick={() => submitDelete(record)}>
+              删除
+            </Button>
+          </Permission>
         </Space>
       ),
     },
@@ -291,7 +321,7 @@ export default function ProductsPage() {
       >
         <Form<ProductFormValues> form={productForm} layout="vertical">
           <Form.Item label="平台" name="platform" rules={[{ required: true, message: '请选择平台' }]}>
-            <Select options={platformOptions} />
+            <Select options={platformOptions} disabled={Boolean(editingProduct)} />
           </Form.Item>
           <Form.Item label="商品 ID" name="product_id" rules={[{ required: true, message: '请输入商品 ID' }]}>
             <Input />

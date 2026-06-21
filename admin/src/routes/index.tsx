@@ -6,10 +6,12 @@ import AnnouncementsPage from '../pages/announcements/AnnouncementsPage';
 import AssetsPage from '../pages/assets/AssetsPage';
 import ConfigsPage from '../pages/configs/ConfigsPage';
 import DashboardPage from '../pages/dashboard/DashboardPage';
+import FeatureCreditConfigsPage from '../pages/feature-credit-configs/FeatureCreditConfigsPage';
 import JobsPage from '../pages/jobs/JobsPage';
 import LoginPage from '../pages/login/LoginPage';
 import PaymentsPage from '../pages/payments/PaymentsPage';
 import ProductsPage from '../pages/products/ProductsPage';
+import RedeemCodesPage from '../pages/redeem-codes/RedeemCodesPage';
 import RolesPage from '../pages/roles/RolesPage';
 import StylesPage from '../pages/styles/StylesPage';
 import UsersPage from '../pages/users/UsersPage';
@@ -29,7 +31,9 @@ export const router = createBrowserRouter([
       { path: 'assets', element: <AssetsPage /> },
       { path: 'payments', element: <PaymentsPage /> },
       { path: 'products', element: <ProductsPage /> },
+      { path: 'redeem-codes', element: <RedeemCodesPage /> },
       { path: 'styles', element: <StylesPage /> },
+      { path: 'feature-credit-configs', element: <FeatureCreditConfigsPage /> },
       { path: 'configs', element: <ConfigsPage /> },
       { path: 'announcements', element: <AnnouncementsPage /> },
       { path: 'admins', element: <AdminsPage /> },

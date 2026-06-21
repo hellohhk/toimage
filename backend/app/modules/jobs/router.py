@@ -10,10 +10,12 @@ from app.core.dependencies import get_session
 from app.modules.auth.dependencies import get_current_user_id
 from app.core.exceptions import AppException, FEATURE_DISABLED, JOB_NOT_FOUND, INSUFFICIENT_CREDITS
 from app.core.responses import success
-from app.modules.jobs.service import JobService, calculate_job_cost
+from app.modules.billing.service import BillingService
+from app.modules.jobs.service import JobService
 from app.modules.jobs.schemas import (
     TextToImageRequest,
     ImageToImageRequest,
+    OldPhotoRestoreRequest,
     EditImageRequest,
     JobResponse,
     JobAssetResponse,
@@ -140,12 +142,42 @@ async def create_image_to_image(
     return _job_response(job, task_id)
 
 
+@router.post("/old-photo-restore", status_code=status.HTTP_201_CREATED)
+async def create_old_photo_restore(
+    request: OldPhotoRestoreRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Create an old-photo restoration job with the backend default prompt."""
+    svc = JobService(session)
+    try:
+        job, task_id = await svc.create_old_photo_restore(user_id, request)
+    except ValueError as e:
+        raise AppException("VALIDATION_ERROR", str(e), status.HTTP_400_BAD_REQUEST)
+    except AppException as e:
+        if e.code in {INSUFFICIENT_CREDITS, FEATURE_DISABLED}:
+            raise
+        raise
+    return _job_response(job, task_id)
+
+
 @router.post("/multi-image-fusion", status_code=status.HTTP_201_CREATED)
 async def create_multi_image_fusion(
     user_id: uuid.UUID = Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_session),
 ) -> dict:
     """Multi-image fusion is retired; keep the route for old clients."""
     _ = user_id
+    try:
+        cost = await BillingService(session).get_job_cost("multi_image_fusion")
+    except ValueError as e:
+        raise AppException("INVALID_JOB_TYPE", str(e), status.HTTP_400_BAD_REQUEST)
+    if not cost.enabled:
+        raise AppException(
+            FEATURE_DISABLED,
+            "该功能暂未开放",
+            status.HTTP_403_FORBIDDEN,
+        )
     raise AppException(
         FEATURE_DISABLED,
         "Multi-image fusion is no longer available.",
@@ -182,17 +214,21 @@ async def estimate_job_cost(
     type: str,
     result_count: int = 1,
     quality: str = "high",
+    session: AsyncSession = Depends(get_session),
 ) -> dict:
     """Return the estimated cost for a job without consuming anything."""
     try:
-        cost = calculate_job_cost(type, result_count, quality)
+        cost = await BillingService(session).get_job_cost(type, result_count, quality)
     except ValueError as e:
         raise AppException("INVALID_JOB_TYPE", str(e), status.HTTP_400_BAD_REQUEST)
     return success(JobCostEstimate(
         job_type=type,
+        feature_key=cost.feature_key,
+        feature_name=cost.feature_name,
         result_count=result_count,
         quality=quality,
-        estimated_cost=cost,
+        estimated_cost=cost.total_cost,
+        enabled=cost.enabled,
     ))
 
 

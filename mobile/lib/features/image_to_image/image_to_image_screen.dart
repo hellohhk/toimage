@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api/api_result.dart';
 import '../../core/models/asset_model.dart';
+import '../../core/models/feature_credit_config_model.dart';
 import '../../core/models/job_model.dart';
+import '../../core/prompt/prompt_builder.dart';
 import '../../core/repositories/asset_repository.dart';
+import '../../core/repositories/feature_credit_config_repository.dart';
 import '../../core/repositories/job_repository.dart';
 import '../../core/repositories/summary_repository.dart';
 import '../../shared/widgets/image_picker_widget.dart' show ImagePickerCard;
@@ -19,7 +22,6 @@ class ImageToImageScreen extends ConsumerStatefulWidget {
 
 class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   final _promptCtrl = TextEditingController();
-  final _negPromptCtrl = TextEditingController();
 
   ImageMeta? _imageMeta;
   UploadResult? _uploadResult;
@@ -33,6 +35,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   int _numImages = 1;
 
   bool _isGenerating = false;
+  FeatureCreditConfigModel _featureConfig =
+      defaultFeatureCreditConfig('image_to_image');
 
   static const _aspectRatios = ['1:1', '4:3', '3:4', '16:9', '9:16'];
   static const _sizes = [
@@ -44,9 +48,14 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _loadFeatureCreditConfig();
+  }
+
+  @override
   void dispose() {
     _promptCtrl.dispose();
-    _negPromptCtrl.dispose();
     super.dispose();
   }
 
@@ -106,6 +115,10 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   // ── Generate ────────────────────────────────────────────────────────────
 
   Future<void> _generate() async {
+    if (!_featureConfig.enabled) {
+      _showError('该功能暂未开放');
+      return;
+    }
     final promptError = _validatePrompt();
     if (promptError != null) {
       _showError(promptError);
@@ -121,9 +134,7 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
       return JobRepository.instance.createImageToImageJob(
         inputAssetIds: [_uploadResult!.assetId],
         prompt: _promptCtrl.text.trim(),
-        negativePrompt: _negPromptCtrl.text.trim().isEmpty
-            ? null
-            : _negPromptCtrl.text.trim(),
+        featureKey: _featureConfig.featureKey,
         strength: _strength,
         resultCount: _numImages,
         promptBlocks: _promptBlocks,
@@ -145,6 +156,18 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
     }
   }
 
+  Future<void> _loadFeatureCreditConfig() async {
+    final result = await FeatureCreditConfigRepository.instance.list();
+    if (!mounted) return;
+    switch (result) {
+      case ApiSuccess(data: final data):
+        setState(() => _featureConfig = data.get('image_to_image'));
+      case ApiError():
+        setState(() =>
+            _featureConfig = defaultFeatureCreditConfig('image_to_image'));
+    }
+  }
+
   void _showError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -163,7 +186,7 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('参考图生成'),
+        title: const Text('图生图'),
         actions: [
           if (_imageMeta != null)
             TextButton(
@@ -229,29 +252,12 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
             const SizedBox(height: 12),
             PromptHelperSection(
               promptController: _promptCtrl,
+              mode: PromptHelperMode.general,
               showImageToImageHelper: true,
               onPromptBlocksChanged: (value) =>
                   setState(() => _promptBlocks = value),
             ),
             const SizedBox(height: 12),
-
-            // Negative prompt
-            Text('Negative Prompt (optional)',
-                style: theme.textTheme.titleSmall),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _negPromptCtrl,
-              maxLines: 2,
-              decoration: InputDecoration(
-                hintText: '排除不要的元素，如：blurry, low quality',
-                hintStyle: TextStyle(
-                    color: theme.colorScheme.onSurfaceVariant
-                        .withValues(alpha: 0.6)),
-                alignLabelWithHint: true,
-              ),
-              textCapitalization: TextCapitalization.sentences,
-            ),
-            const SizedBox(height: 24),
 
             // Reference strength
             _buildStrengthSection(theme),
@@ -272,6 +278,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
             const SizedBox(height: 32),
 
             // Generate button
+            _buildFeatureCreditNotice(theme),
+            const SizedBox(height: 10),
             _buildGenerateButton(theme),
             const SizedBox(height: 40),
           ],
@@ -484,7 +492,8 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
   Widget _buildGenerateButton(ThemeData theme) {
     final canGenerate = _uploadResult != null &&
         _promptCtrl.text.trim().isNotEmpty &&
-        !_isGenerating;
+        !_isGenerating &&
+        _featureConfig.enabled;
 
     return SizedBox(
       width: double.infinity,
@@ -525,6 +534,40 @@ class _ImageToImageScreenState extends ConsumerState<ImageToImageScreen> {
                 ],
               ),
       ),
+    );
+  }
+
+  Widget _buildFeatureCreditNotice(ThemeData theme) {
+    final disabled = !_featureConfig.enabled;
+    final text = disabled
+        ? '该功能暂未开放'
+        : _featureConfig.creditCost == 0
+            ? '${_featureConfig.featureName}当前免费'
+            : '${_featureConfig.featureName}每次生成消耗 ${_featureConfig.creditCost} 积分';
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(
+          disabled ? Icons.lock_outline : Icons.toll_outlined,
+          size: 16,
+          color: disabled
+              ? theme.colorScheme.error
+              : theme.colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: disabled
+                  ? theme.colorScheme.error
+                  : theme.colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

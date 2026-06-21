@@ -54,3 +54,6 @@ Thumbs.db
 # Local temporary files
 tmp/
 temp/
+ERROR.txt
+pay.txt
+backend/celerybeat-schedule*

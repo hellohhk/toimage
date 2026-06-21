@@ -5,22 +5,21 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 
+from fastapi import status
 from sqlalchemy import select, and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import AppException, INSUFFICIENT_CREDITS
+from app.core.exceptions import AppException, FEATURE_DISABLED, INSUFFICIENT_CREDITS
 from app.modules.billing.models import CreditWallet, Subscription
+from app.modules.feature_credit_config import (
+    DEFAULT_FEATURE_BY_KEY,
+    FeatureCreditConfigService,
+    calculate_configured_job_cost,
+    feature_key_for_job_type,
+    get_default_feature_config,
+)
 from app.repositories.billing import BillingRepository
-
-
-# ─── Cost table ───────────────────────────────────────────────────────────────
-
-_BASE_COSTS: dict[str, int] = {
-    "text_to_image": 1,
-    "image_to_image": 1,
-    "edit_image": 1,
-}
 
 
 def calculate_job_cost(
@@ -28,15 +27,18 @@ def calculate_job_cost(
     result_count: int = 1,
     quality: str = "high",
 ) -> int:
-    """Return the number of credits required for a job.
+    """Legacy fallback cost helper based on centralized default config."""
+    feature_key = feature_key_for_job_type(job_type)
+    config = get_default_feature_config(feature_key)
+    return calculate_configured_job_cost(config["credit_cost"], result_count, quality)
 
-    Base cost is per image. high quality doubles the cost.
-    """
-    if job_type not in _BASE_COSTS:
-        raise ValueError(f"Unknown job type: {job_type!r}")
-    base = _BASE_COSTS[job_type]
-    multiplier = 2 if quality == "high" else 1
-    return base * result_count * multiplier
+
+def resolve_billing_feature_key(job_type: str, feature_key_override: str | None = None) -> str:
+    if feature_key_override is not None:
+        if feature_key_override not in DEFAULT_FEATURE_BY_KEY:
+            raise ValueError(f"Unknown feature key: {feature_key_override!r}")
+        return feature_key_override
+    return feature_key_for_job_type(job_type)
 
 
 # ─── Consumption result ─────────────────────────────────────────────────────────
@@ -49,6 +51,19 @@ class EntitlementResult:
     used_subscription: bool
     subscription_quota_used: int = 0
     credits_used: int = 0
+    feature_key: str | None = None
+    credit_transaction_id: uuid.UUID | None = None
+
+
+@dataclass(slots=True)
+class FeatureCostResult:
+    """Resolved per-feature credit cost for a job request."""
+
+    feature_key: str
+    feature_name: str
+    credit_cost: int
+    enabled: bool
+    total_cost: int
 
 
 # ─── Billing service ──────────────────────────────────────────────────────────
@@ -97,23 +112,50 @@ class BillingService:
         job_type: str,
         result_count: int = 1,
         quality: str = "high",
+        feature_key_override: str | None = None,
     ) -> EntitlementResult:
         """Raise ``INSUFFICIENT_CREDITS`` if the user cannot afford the job."""
-        cost = calculate_job_cost(job_type, result_count, quality)
+        feature_cost = await self.get_job_cost(job_type, result_count, quality, feature_key_override)
+        self._ensure_feature_enabled(feature_cost)
+        cost = feature_cost.total_cost
+        if cost == 0:
+            return EntitlementResult(
+                total_cost=0,
+                used_subscription=False,
+                feature_key=feature_cost.feature_key,
+            )
+
         entitlements = await self.get_user_entitlements(user_id)
+        entitlements.feature_key = feature_cost.feature_key
+        entitlements.total_cost = cost
 
         total_available = entitlements.subscription_quota_used + entitlements.credits_used
         if total_available < cost:
             raise AppException(
                 INSUFFICIENT_CREDITS,
-                f"Insufficient entitlements: need {cost} credits, "
-                f"have {total_available} "
-                f"(subscription: {entitlements.subscription_quota_used}, "
-                f"credits: {entitlements.credits_used})",
+                "积分不足",
                 status_code=402,
             )
 
         return entitlements
+
+    async def get_job_cost(
+        self,
+        job_type: str,
+        result_count: int = 1,
+        quality: str = "high",
+        feature_key_override: str | None = None,
+    ) -> FeatureCostResult:
+        feature_key = resolve_billing_feature_key(job_type, feature_key_override)
+        config = await FeatureCreditConfigService(self._session).get_config_for_feature_key(feature_key)
+        credit_cost = int(config["credit_cost"])
+        return FeatureCostResult(
+            feature_key=feature_key,
+            feature_name=str(config["feature_name"]),
+            credit_cost=credit_cost,
+            enabled=bool(config["enabled"]),
+            total_cost=calculate_configured_job_cost(credit_cost, result_count, quality),
+        )
 
     # ── Consumption ─────────────────────────────────────────────────────────
 
@@ -123,6 +165,7 @@ class BillingService:
         job_type: str,
         result_count: int = 1,
         quality: str = "high",
+        feature_key_override: str | None = None,
     ) -> EntitlementResult:
         """Atomically reserve job cost and record it in the result.
 
@@ -138,7 +181,15 @@ class BillingService:
         AppException(INSUFFICIENT_CREDITS, 402)
             If neither subscription quota nor credits cover the cost.
         """
-        cost = calculate_job_cost(job_type, result_count, quality)
+        feature_cost = await self.get_job_cost(job_type, result_count, quality, feature_key_override)
+        self._ensure_feature_enabled(feature_cost)
+        cost = feature_cost.total_cost
+        if cost == 0:
+            return EntitlementResult(
+                total_cost=0,
+                used_subscription=False,
+                feature_key=feature_cost.feature_key,
+            )
 
         # ── Acquire row locks in deterministic order to prevent deadlocks.
         #    We lock on the primary key directly so the lock is acquired atomically
@@ -172,14 +223,13 @@ class BillingService:
         if total_available < cost:
             raise AppException(
                 INSUFFICIENT_CREDITS,
-                f"Insufficient entitlements: need {cost} credits, "
-                f"have {total_available} "
-                f"(subscription: {sub_quota}, credits: {credits})",
+                "积分不足",
                 status_code=402,
             )
 
         sub_deducted = min(sub_quota, cost)
         remaining = cost - sub_deducted
+        credit_transaction_id = None
 
         # Deduct from subscription first
         if sub_deducted > 0 and subscription is not None:
@@ -190,20 +240,25 @@ class BillingService:
         if remaining > 0 and wallet is not None:
             wallet.balance -= remaining
             await self._session.flush()
-            await self._billing_repo._record_transaction(
+            transaction = await self._billing_repo._record_transaction(
                 user_id=user_id,
                 wallet_id=wallet.id,
                 tx_type="consume",
                 amount=-remaining,
                 balance_after=wallet.balance,
-                description=f"Job cost for {job_type} ({remaining} credits)",
+                feature_key=feature_cost.feature_key,
+                credit_cost=remaining,
+                description=f"{feature_cost.feature_name}消耗 {remaining} 积分",
             )
+            credit_transaction_id = transaction.id
 
         return EntitlementResult(
             total_cost=cost,
             used_subscription=sub_deducted > 0,
             subscription_quota_used=sub_deducted,
             credits_used=remaining,
+            feature_key=feature_cost.feature_key,
+            credit_transaction_id=credit_transaction_id,
         )
 
     # ── Refund ──────────────────────────────────────────────────────────────
@@ -214,6 +269,8 @@ class BillingService:
         job_id: uuid.UUID,
         job_subscription_quota_used: int,
         job_credits_used: int,
+        job_type: str | None = None,
+        feature_key: str | None = None,
     ) -> EntitlementResult:
         """Return deducted entitlements to the user after a failed job.
 
@@ -262,6 +319,12 @@ class BillingService:
                 result = await self._session.execute(stmt)
                 wallet = result.scalar_one()
                 wallet.balance += job_credits_used
+                ledger_feature_key = feature_key
+                if ledger_feature_key is None and job_type:
+                    try:
+                        ledger_feature_key = feature_key_for_job_type(job_type)
+                    except ValueError:
+                        ledger_feature_key = None
                 try:
                     await self._billing_repo._record_transaction(
                         user_id=user_id,
@@ -270,7 +333,9 @@ class BillingService:
                         amount=job_credits_used,
                         balance_after=wallet.balance,
                         related_job_id=job_id,
-                        description=f"Refund for failed job {job_id}",
+                        feature_key=ledger_feature_key,
+                        credit_cost=job_credits_used,
+                        description=f"生图失败退还 {job_credits_used} 积分",
                         idempotency_key=refund_idempotency_key,
                     )
                 except IntegrityError:
@@ -289,3 +354,12 @@ class BillingService:
             subscription_quota_used=sub_restored,
             credits_used=credits_restored,
         )
+
+    @staticmethod
+    def _ensure_feature_enabled(feature_cost: FeatureCostResult) -> None:
+        if not feature_cost.enabled:
+            raise AppException(
+                FEATURE_DISABLED,
+                "该功能暂未开放",
+                status.HTTP_403_FORBIDDEN,
+            )

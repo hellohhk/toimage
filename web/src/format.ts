@@ -41,7 +41,12 @@ export function jobTypeLabel(type: string): string {
   const map: Record<string, string> = {
     text_to_image: '文生图',
     image_to_image: '图生图',
+    reference_image: '参考图生成',
+    image_fusion: '多图融合',
     edit_image: '局部编辑',
+    multi_image_fusion: '多图融合',
+    poster_design: '海报生成',
+    old_photo_restore: '老照片修复',
   };
   return map[type] || type;
 }

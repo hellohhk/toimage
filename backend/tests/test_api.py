@@ -500,14 +500,16 @@ class TestImageToImage:
 
         with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
              patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
-             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()) as billing_cls, \
              patch("app.workers.image_tasks.image_to_image_task") as mock_task:
+            mock_billing = billing_cls.return_value
             mock_task.delay.return_value = MagicMock(id=task_id)
 
             response = client.post(
                 "/v1/jobs/image-to-image",
                 json={
                     "prompt": "combine these references",
+                    "feature_key": "reference_image",
                     "reference_asset_ids": [str(asset_id) for asset_id in asset_ids],
                     "result_count": 1,
                     "quality": "standard",
@@ -518,9 +520,14 @@ class TestImageToImage:
         assert response.status_code == 201, response.json()
         assert mock_job_repo.attach_asset_to_job.await_count == 4
         create_kwargs = mock_job_repo.create_job.call_args.kwargs
+        assert create_kwargs["metadata"]["feature_key"] == "reference_image"
         assert create_kwargs["metadata"]["reference_asset_ids"] == [
             str(asset_id) for asset_id in asset_ids
         ]
+        mock_billing.check_and_consume_for_job.assert_awaited_once()
+        billing_kwargs = mock_billing.check_and_consume_for_job.call_args.args
+        assert billing_kwargs[1] == "image_to_image"
+        assert billing_kwargs[4] == "reference_image"
         mock_task.delay.assert_called_once()
         assert mock_task.delay.call_args.args[1] == [str(asset_id) for asset_id in asset_ids]
 
@@ -594,10 +601,179 @@ class TestImageToImage:
         assert response.status_code == 422
 
 
+class TestOldPhotoRestore:
+    def _billing_service(self):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            return_value=EntitlementResult(
+                total_cost=2,
+                used_subscription=False,
+                subscription_quota_used=0,
+                credits_used=2,
+            )
+        )
+        return mock_billing_svc
+
+    def test_old_photo_restore_injects_default_prompt_and_feature_key(
+        self,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        asset_id = uuid.uuid4()
+        job_id = uuid.uuid4()
+        task_id = "task-old-photo"
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="old_photo_restore",
+            status="queued",
+            cost=2,
+            credits_used=2,
+        )
+
+        async def create_job(**kwargs):
+            created_job.prompt = kwargs["prompt"]
+            created_job.extra_metadata = kwargs.get("metadata")
+            created_job.credits_cost = kwargs["credits_cost"]
+            created_job.credits_used = kwargs["credits_used"]
+            return created_job
+
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(side_effect=create_job)
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=f"https://cdn.test/{asset_id}.png",
+                )
+            ]
+        )
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()) as billing_cls, \
+             patch("app.workers.image_tasks.image_to_image_task") as mock_task:
+            mock_billing = billing_cls.return_value
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/old-photo-restore",
+                json={"image_asset_id": str(asset_id)},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()["data"]
+        assert data["type"] == "old_photo_restore"
+        assert "高清修复与自然彩色化" in data["prompt"]
+        assert data["metadata"]["feature_key"] == "old_photo_restore"
+        assert data["metadata"]["feature_name"] == "老照片修复"
+        assert data["metadata"]["default_prompt_injected"] is True
+        assert data["metadata"]["image_asset_id"] == str(asset_id)
+        mock_billing.check_and_consume_for_job.assert_awaited_once()
+        billing_args = mock_billing.check_and_consume_for_job.call_args.args
+        assert billing_args[1] == "old_photo_restore"
+        assert billing_args[4] == "old_photo_restore"
+        mock_job_repo.attach_asset_to_job.assert_awaited_once_with(
+            job_id=job_id,
+            asset_id=asset_id,
+            role="reference",
+            sort_order=0,
+        )
+        mock_task.delay.assert_called_once()
+        assert mock_task.delay.call_args.args[1] == [str(asset_id)]
+        assert "高清修复与自然彩色化" in mock_task.delay.call_args.kwargs["prompt"]
+        assert mock_task.delay.call_args.kwargs["reference_strength"] == 1.0
+
+    def test_old_photo_restore_rejects_missing_upload(self, client, auth_a, user_a_id):
+        asset_id = uuid.uuid4()
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=None,
+                )
+            ]
+        )
+
+        with patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo):
+            response = client.post(
+                "/v1/jobs/old-photo-restore",
+                json={"image_asset_id": str(asset_id)},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    def test_old_photo_restore_disabled_returns_feature_disabled(
+        self,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        from app.core.exceptions import AppException, FEATURE_DISABLED
+
+        asset_id = uuid.uuid4()
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.check_and_consume_for_job = AsyncMock(
+            side_effect=AppException(
+                FEATURE_DISABLED,
+                "该功能暂未开放",
+                status_code=403,
+            )
+        )
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=f"https://cdn.test/{asset_id}.png",
+                )
+            ]
+        )
+
+        with patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=mock_billing_svc):
+            response = client.post(
+                "/v1/jobs/old-photo-restore",
+                json={"image_asset_id": str(asset_id)},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 403
+        data = response.json()
+        assert data["error"]["code"] == "FEATURE_DISABLED"
+        assert data["error"]["message"] == "该功能暂未开放"
+
+
 # ─── 6. Jobs — edit_image ───────────────────────────────────────────────────
 
 class TestMultiImageFusionDisabled:
-    def test_create_multi_image_fusion_returns_gone(self, client, auth_a):
+    @patch("app.modules.jobs.router.BillingService")
+    def test_create_multi_image_fusion_returns_disabled_message(
+        self,
+        mock_billing_svc_cls,
+        client,
+        auth_a,
+    ):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(return_value=MagicMock(enabled=False))
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
         response = client.post(
             "/v1/jobs/multi-image-fusion",
             json={
@@ -607,10 +783,12 @@ class TestMultiImageFusionDisabled:
             headers=auth_a,
         )
 
-        assert response.status_code == 410
+        assert response.status_code == 403
         data = response.json()
         assert data["success"] is False
         assert data["error"]["code"] == "FEATURE_DISABLED"
+        assert data["error"]["message"] == "该功能暂未开放"
+        mock_billing_svc.get_job_cost.assert_awaited_once_with("multi_image_fusion")
 
 
 class TestEditImage:
@@ -1127,6 +1305,8 @@ class TestJobFailureRefund:
             job_id=job_id,
             job_subscription_quota_used=0,
             job_credits_used=2,
+            job_type="text_to_image",
+            feature_key=None,
         )
 
     @patch("app.modules.jobs.service.JobRepository")
@@ -1167,26 +1347,106 @@ class TestJobFailureRefund:
         mock_billing_svc.refund_for_failed_job.assert_not_called()
 
 
+class TestFeatureCreditConfigRoutes:
+    @patch("app.modules.jobs.router.BillingService")
+    def test_multi_image_fusion_uses_feature_config_disabled_message(
+        self,
+        mock_billing_svc_cls,
+        client,
+        auth_a,
+    ):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(
+            return_value=MagicMock(enabled=False)
+        )
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
+        response = client.post("/v1/jobs/multi-image-fusion", headers=auth_a)
+
+        assert response.status_code == 403
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "FEATURE_DISABLED"
+        assert data["error"]["message"] == "该功能暂未开放"
+        mock_billing_svc.get_job_cost.assert_awaited_once_with("multi_image_fusion")
+
+
 # ─── Bonus: estimate-cost ────────────────────────────────────────────────────
 
 class TestEstimateCost:
-    def test_estimate_cost_text_to_image(self, client):
+    @patch("app.modules.jobs.router.BillingService")
+    def test_estimate_cost_text_to_image(self, mock_billing_svc_cls, client):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(
+            return_value=MagicMock(
+                feature_key="text_to_image",
+                feature_name="文生图",
+                total_cost=1,
+                enabled=True,
+            )
+        )
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
         response = client.get("/v1/jobs/estimate-cost?type=text_to_image&result_count=1&quality=high")
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is True
-        assert data["data"]["estimated_cost"] == 2  # 1 × 1 × 2
+        assert data["data"]["feature_key"] == "text_to_image"
+        assert data["data"]["feature_name"] == "文生图"
+        assert data["data"]["estimated_cost"] == 1
+        assert data["data"]["enabled"] is True
+        mock_billing_svc.get_job_cost.assert_awaited_once_with("text_to_image", 1, "high")
 
-    def test_estimate_cost_multi_image_fusion(self, client):
+    @patch("app.modules.jobs.router.BillingService")
+    def test_estimate_cost_old_photo_restore(self, mock_billing_svc_cls, client):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(
+            return_value=MagicMock(
+                feature_key="old_photo_restore",
+                feature_name="老照片修复",
+                total_cost=2,
+                enabled=True,
+            )
+        )
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
+        response = client.get("/v1/jobs/estimate-cost?type=old_photo_restore")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["feature_key"] == "old_photo_restore"
+        assert data["feature_name"] == "老照片修复"
+        assert data["estimated_cost"] == 2
+
+    @patch("app.modules.jobs.router.BillingService")
+    def test_estimate_cost_multi_image_fusion(self, mock_billing_svc_cls, client):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(
+            return_value=MagicMock(
+                feature_key="image_fusion",
+                feature_name="多图融合",
+                total_cost=2,
+                enabled=False,
+            )
+        )
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
         response = client.get("/v1/jobs/estimate-cost?type=multi_image_fusion&result_count=2&quality=high")
-        assert response.status_code == 400
-        data = response.json()
-        assert data["success"] is False
-        assert data["error"]["code"] == "INVALID_JOB_TYPE"
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["feature_key"] == "image_fusion"
+        assert data["estimated_cost"] == 2
+        assert data["enabled"] is False
 
-    def test_estimate_cost_invalid_type(self, client):
+    @patch("app.modules.jobs.router.BillingService")
+    def test_estimate_cost_invalid_type(self, mock_billing_svc_cls, client):
+        mock_billing_svc = AsyncMock()
+        mock_billing_svc.get_job_cost = AsyncMock(
+            side_effect=ValueError("Unknown job type: 'unknown_type'")
+        )
+        mock_billing_svc_cls.return_value = mock_billing_svc
+
         response = client.get("/v1/jobs/estimate-cost?type=unknown_type")
-        assert response.status_code == 400
         data = response.json()
+        assert response.status_code == 400
         assert data["success"] is False
         assert data["error"]["code"] == "INVALID_JOB_TYPE"

@@ -7,9 +7,13 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/api/api_result.dart';
 import '../../core/models/asset_model.dart';
+import '../../core/models/feature_credit_config_model.dart';
 import '../../core/models/job_model.dart';
+import '../../core/prompt/prompt_builder.dart';
 import '../../core/repositories/asset_repository.dart';
+import '../../core/repositories/feature_credit_config_repository.dart';
 import '../../core/repositories/job_repository.dart';
+import '../../shared/widgets/prompt_helper_section.dart';
 import '../../shared/widgets/redesign.dart';
 import '../job/job_result_screen.dart';
 
@@ -22,6 +26,7 @@ class ImageEditScreen extends StatefulWidget {
 
 class _ImageEditScreenState extends State<ImageEditScreen> {
   final _promptCtrl = TextEditingController();
+  Map<String, dynamic>? _promptBlocks;
   ImageMeta? _image;
   final List<_MaskStroke> _strokes = [];
   _MaskStroke? _activeStroke;
@@ -29,6 +34,14 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
   String _quality = 'medium';
   bool _isSubmitting = false;
   String? _status;
+  FeatureCreditConfigModel _featureConfig =
+      defaultFeatureCreditConfig('inpaint');
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFeatureCreditConfig();
+  }
 
   @override
   void dispose() {
@@ -70,16 +83,27 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
             RGlassCard(
               padding: const EdgeInsets.all(16),
               borderRadius: BorderRadius.circular(18),
-              child: TextField(
-                controller: _promptCtrl,
-                minLines: 3,
-                maxLines: 5,
-                enabled: !_isSubmitting,
-                decoration: const InputDecoration(
-                  border: InputBorder.none,
-                  hintText: '例如：把涂抹区域改成一束红玫瑰，保持背景、光线和构图不变',
-                  hintStyle: TextStyle(color: RedesignColors.muted, height: 1.5),
-                ),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _promptCtrl,
+                    minLines: 3,
+                    maxLines: 5,
+                    enabled: !_isSubmitting,
+                    decoration: const InputDecoration(
+                      border: InputBorder.none,
+                      hintText: '例如：把涂抹区域改成一束红玫瑰，保持背景、光线和构图不变',
+                      hintStyle: TextStyle(color: RedesignColors.muted, height: 1.5),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  PromptHelperSection(
+                    promptController: _promptCtrl,
+                    mode: PromptHelperMode.editImage,
+                    onPromptBlocksChanged: (value) =>
+                        setState(() => _promptBlocks = value),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 14),
@@ -99,8 +123,11 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
               ),
             ],
             const SizedBox(height: 18),
+            _EditFeatureCreditNotice(config: _featureConfig),
+            const SizedBox(height: 10),
             RGradientButton(
-              onPressed: _isSubmitting ? null : _submit,
+              onPressed:
+                  _isSubmitting || !_featureConfig.enabled ? null : _submit,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -204,6 +231,10 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
   }
 
   Future<void> _submit() async {
+    if (!_featureConfig.enabled) {
+      _showError('该功能暂未开放');
+      return;
+    }
     final image = _image;
     final prompt = _promptCtrl.text.trim();
     if (image == null) {
@@ -252,6 +283,8 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
           inputAssetId: originalUpload.assetId,
           maskAssetId: maskUpload.assetId,
           prompt: prompt,
+          featureKey: _featureConfig.featureKey,
+          promptBlocks: _promptBlocks,
           imageSize: 'auto',
           quality: _quality,
           resultCount: 1,
@@ -270,6 +303,17 @@ class _ImageEditScreenState extends State<ImageEditScreen> {
       if (!mounted) return;
       setState(() => _isSubmitting = false);
       _showError(error.toString());
+    }
+  }
+
+  Future<void> _loadFeatureCreditConfig() async {
+    final result = await FeatureCreditConfigRepository.instance.list();
+    if (!mounted) return;
+    switch (result) {
+      case ApiSuccess(data: final data):
+        setState(() => _featureConfig = data.get('inpaint'));
+      case ApiError():
+        setState(() => _featureConfig = defaultFeatureCreditConfig('inpaint'));
     }
   }
 
@@ -593,6 +637,44 @@ class _QualitySelector extends StatelessWidget {
       ],
       selected: {value},
       onSelectionChanged: enabled ? (next) => onChanged(next.first) : null,
+    );
+  }
+}
+
+class _EditFeatureCreditNotice extends StatelessWidget {
+  final FeatureCreditConfigModel config;
+
+  const _EditFeatureCreditNotice({required this.config});
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = !config.enabled;
+    final text = disabled
+        ? '该功能暂未开放'
+        : config.creditCost == 0
+            ? '${config.featureName}当前免费'
+            : '${config.featureName}每次生成消耗 ${config.creditCost} 积分';
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(
+          disabled ? Icons.lock_outline_rounded : Icons.toll_rounded,
+          size: 16,
+          color: disabled ? RedesignColors.danger : RedesignColors.muted,
+        ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: disabled ? RedesignColors.danger : RedesignColors.muted,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

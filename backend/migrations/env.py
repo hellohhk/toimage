@@ -20,6 +20,7 @@ from app.modules.jobs.models import Job, JobAsset, JobEvent
 from app.modules.assets.models import Asset
 from app.modules.billing.models import CreditWallet, CreditTransaction, Subscription, Product
 from app.modules.payments.models import Payment
+from app.modules.redeem_codes.models import RedeemCode
 from app.modules.admin.models import (
     AdminAuditLog,
     AdminPermission,

@@ -20,14 +20,14 @@ from __future__ import annotations
 
 import time
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 from celery import Task
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.workers.celery_app import celery_app
@@ -39,10 +39,17 @@ from app.modules.jobs.models import Job, JobAsset, JobEvent
 from app.modules.jobs.image_validation import validate_brush_mask_pair
 from app.modules.assets.models import Asset
 from app.modules.billing.models import CreditWallet, Subscription
+from app.modules.feature_credit_config import feature_key_for_job_type
 from app.modules.ai.openai_client import OpenAIImageClient, ImageResult
 from app.utils.r2_storage import r2_storage
 
 settings = get_settings()
+
+STALE_PENDING_QUEUED_AFTER = timedelta(minutes=30)
+STALE_PROCESSING_AFTER = timedelta(hours=2)
+STALE_JOB_BATCH_SIZE = 100
+STALE_JOB_ERROR_CODE = "JOB_STALE_TIMEOUT"
+STALE_JOB_ERROR_MESSAGE = "任务长时间未完成，系统已自动失败并退回消耗。"
 
 EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE = (
     "Only edit the masked transparent area. Keep all unmasked areas unchanged, "
@@ -162,6 +169,16 @@ def _is_terminal(job: Job | None) -> bool:
     return job.status in ("succeeded", "failed", "canceled", "refunded")
 
 
+def _reload_job_if_active(session: Session, job_id: str, log: Any) -> Job | None:
+    """Reload the job before writing outputs; skip if another process made it terminal."""
+    session.expire_all()
+    job = _load_job(session, job_id)
+    if _is_terminal(job):
+        log.info("job_became_terminal_before_write", status=job.status if job else None)
+        return None
+    return job
+
+
 def _refund_sync(
     session: Session,
     job: Job,
@@ -173,6 +190,10 @@ def _refund_sync(
     """
     total = job.subscription_quota_used + job.credits_used
     if total == 0:
+        return
+
+    metadata = dict(job.extra_metadata) if isinstance(job.extra_metadata, dict) else {}
+    if metadata.get("refunded") is True:
         return
 
     log = log or _task_logger(str(job.id))
@@ -204,6 +225,13 @@ def _refund_sync(
         wallet = result.scalar_one_or_none()
         if wallet is not None:
             wallet.balance += job.credits_used
+            metadata = job.extra_metadata if isinstance(job.extra_metadata, dict) else {}
+            feature_key = metadata.get("feature_key")
+            if not isinstance(feature_key, str) or not feature_key:
+                try:
+                    feature_key = feature_key_for_job_type(job.type)
+                except ValueError:
+                    feature_key = None
             tx = _create_sync_transaction(
                 session,
                 user_id=job.user_id,
@@ -212,10 +240,18 @@ def _refund_sync(
                 amount=job.credits_used,
                 balance_after=wallet.balance,
                 related_job_id=job.id,
-                description=f"Refund for failed job {job.id}",
+                feature_key=feature_key,
+                credit_cost=job.credits_used,
+                description=f"生图失败退还 {job.credits_used} 积分",
             )
             session.add(tx)
 
+    metadata.update({
+        "refunded": True,
+        "refunded_at": _now().isoformat(),
+        "refund_reason": "Worker marked job failed",
+    })
+    job.extra_metadata = metadata
     session.flush()
     log.info("job_refund_complete", total=total)
 
@@ -229,6 +265,8 @@ def _create_sync_transaction(
     balance_after: int,
     related_job_id: Any = None,
     related_payment_id: Any = None,
+    feature_key: str | None = None,
+    credit_cost: int | None = None,
     description: str | None = None,
 ):
     from app.modules.billing.models import CreditTransaction
@@ -240,6 +278,8 @@ def _create_sync_transaction(
         balance_after=balance_after,
         related_job_id=related_job_id,
         related_payment_id=related_payment_id,
+        feature_key=feature_key,
+        credit_cost=credit_cost,
         description=description,
     )
 
@@ -429,6 +469,112 @@ def _upload_result_images(
 
 # ─── Celery task definitions ────────────────────────────────────────────────────
 
+@celery_app.task(name="app.workers.image_tasks.expire_due_subscriptions_task")
+def expire_due_subscriptions_task() -> dict[str, int]:
+    """Mark active subscriptions as expired after their period ends."""
+    session = _get_sync_session()
+    now = _now()
+    try:
+        result = session.execute(
+            select(Subscription).where(
+                Subscription.status.in_(["active", "grace_period"]),
+                Subscription.current_period_end <= now,
+            )
+        )
+        subscriptions = list(result.scalars().all())
+        for subscription in subscriptions:
+            subscription.status = "expired"
+        expired_count = len(subscriptions)
+        session.commit()
+        get_logger("worker").info("subscriptions_expired", count=expired_count)
+        return {"expired": expired_count}
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@celery_app.task(name="app.workers.image_tasks.reconcile_stale_jobs_task")
+def reconcile_stale_jobs_task() -> dict[str, int]:
+    """Fail and refund image jobs that stayed non-terminal for too long."""
+    log = get_logger("worker")
+    session = _get_sync_session()
+    now = _now()
+    pending_queued_cutoff = now - STALE_PENDING_QUEUED_AFTER
+    processing_cutoff = now - STALE_PROCESSING_AFTER
+    failed = 0
+    refunded = 0
+
+    try:
+        result = session.execute(
+            select(Job)
+            .where(
+                or_(
+                    and_(Job.status == "pending", Job.created_at <= pending_queued_cutoff),
+                    and_(
+                        Job.status == "queued",
+                        or_(
+                            and_(Job.queued_at.is_not(None), Job.queued_at <= pending_queued_cutoff),
+                            and_(Job.queued_at.is_(None), Job.created_at <= pending_queued_cutoff),
+                        ),
+                    ),
+                    and_(
+                        Job.status == "processing",
+                        or_(
+                            and_(Job.started_at.is_not(None), Job.started_at <= processing_cutoff),
+                            and_(Job.started_at.is_(None), Job.created_at <= processing_cutoff),
+                        ),
+                    ),
+                )
+            )
+            .order_by(Job.created_at.asc())
+            .with_for_update(skip_locked=True)
+            .limit(STALE_JOB_BATCH_SIZE)
+        )
+        jobs = list(result.scalars().all())
+
+        for job in jobs:
+            if _is_terminal(job):
+                continue
+            previous_status = job.status
+            stale_since = job.started_at if previous_status == "processing" else job.queued_at or job.created_at
+            was_billable = (job.subscription_quota_used + job.credits_used) > 0
+
+            _log_event(
+                session,
+                str(job.id),
+                "job_stale_timeout",
+                STALE_JOB_ERROR_MESSAGE,
+                {
+                    "previous_status": previous_status,
+                    "stale_since": stale_since.isoformat() if stale_since else None,
+                    "pending_queued_timeout_seconds": int(STALE_PENDING_QUEUED_AFTER.total_seconds()),
+                    "processing_timeout_seconds": int(STALE_PROCESSING_AFTER.total_seconds()),
+                },
+            )
+            _refund_sync(session, job, log)
+            _set_status(
+                session,
+                job,
+                "failed",
+                error_code=STALE_JOB_ERROR_CODE,
+                error_message=STALE_JOB_ERROR_MESSAGE,
+            )
+            failed += 1
+            if was_billable:
+                refunded += 1
+
+        session.commit()
+        log.info("stale_jobs_reconciled", failed=failed, refunded=refunded)
+        return {"failed": failed, "refunded": refunded}
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 @celery_app.task(
     bind=True,
     base=ImageTask,
@@ -484,6 +630,11 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
             "request_id": result.request_id,
             "usage": result.usage,
         })
+        active_job = _reload_job_if_active(session, job_id, log)
+        if active_job is None:
+            _commit(session)
+            return {"job_id": job_id, "status": "terminal_skip"}
+        job = active_job
 
         # 3. Upload results
         assets = _upload_result_images(session, job, result, log)
@@ -576,8 +727,13 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
             ref_bytes = _download_asset_bytes(asset.storage_key, log)
             log.info("asset_downloaded", asset_id=str(asset.id), size_bytes=len(ref_bytes))
             suffix = Path(asset.storage_key).suffix or ".png"
-            ref_path = Path(f"/tmp/ref_{job_id}_{index}{suffix}")
-            ref_path.write_bytes(ref_bytes)
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=suffix,
+                prefix=f"ref_{job_id}_{index}_",
+            ) as ref_tmp:
+                ref_tmp.write(ref_bytes)
+                ref_path = Path(ref_tmp.name)
             ref_paths.append(ref_path)
 
         try:
@@ -603,6 +759,11 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
             openai_request_id=result_img.request_id,
         )
         _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+        active_job = _reload_job_if_active(session, job_id, log)
+        if active_job is None:
+            _commit(session)
+            return {"job_id": job_id, "status": "terminal_skip"}
+        job = active_job
 
         assets = _upload_result_images(session, job, result_img, log)
         log.info("results_uploaded", asset_count=len(assets))
@@ -733,6 +894,11 @@ def edit_image_task(
             openai_request_id=result_img.request_id,
         )
         _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+        active_job = _reload_job_if_active(session, job_id, log)
+        if active_job is None:
+            _commit(session)
+            return {"job_id": job_id, "status": "terminal_skip"}
+        job = active_job
 
         assets = _upload_result_images(session, job, result_img, log, role="output_image")
         log.info("results_uploaded", asset_count=len(assets))

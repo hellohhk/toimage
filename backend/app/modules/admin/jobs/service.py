@@ -252,6 +252,8 @@ class AdminJobService:
             job_id=job.id,
             job_subscription_quota_used=job.subscription_quota_used,
             job_credits_used=job.credits_used,
+            job_type=job.type,
+            feature_key=self._job_feature_key(job),
         )
         metadata.update({
             "refunded": True,
@@ -432,6 +434,12 @@ class AdminJobService:
         return job.status == "refunded" or bool((job.extra_metadata or {}).get("refunded"))
 
     @staticmethod
+    def _job_feature_key(job: Job) -> str | None:
+        metadata = job.extra_metadata if isinstance(job.extra_metadata, dict) else {}
+        feature_key = metadata.get("feature_key")
+        return feature_key if isinstance(feature_key, str) and feature_key else None
+
+    @staticmethod
     def _thumbnail_url(job: Job) -> str | None:
         sorted_assets = sorted(job.job_assets, key=lambda item: (0 if item.role == "thumbnail" else 1, item.sort_order))
         for job_asset in sorted_assets:
@@ -473,7 +481,7 @@ class AdminJobService:
             payload["style_preset"] = metadata.get("style_preset")
             return text_to_image_task.delay(str(job.id), **payload).id
 
-        if job.type == "image_to_image":
+        if job.type in {"image_to_image", "old_photo_restore"}:
             reference_assets = [
                 item.asset_id
                 for item in sorted(original_assets, key=lambda asset: asset.sort_order)
@@ -481,7 +489,10 @@ class AdminJobService:
             ]
             if not reference_assets:
                 raise AppException(ADMIN_JOB_RETRY_FAILED, "Missing reference asset", status.HTTP_400_BAD_REQUEST)
-            payload["reference_strength"] = metadata.get("reference_strength", 0.75)
+            payload["reference_strength"] = metadata.get(
+                "reference_strength",
+                1.0 if job.type == "old_photo_restore" else 0.75,
+            )
             return image_to_image_task.delay(
                 str(job.id),
                 [str(asset_id) for asset_id in reference_assets],

@@ -129,6 +129,9 @@ class AdminCreditTransactionItem(BaseModel):
     balance_after: int
     related_job_id: str | None = None
     related_payment_id: str | None = None
+    related_redeem_code_id: str | None = None
+    feature_key: str | None = None
+    credit_cost: int | None = None
     description: str | None = None
     created_at: str
 

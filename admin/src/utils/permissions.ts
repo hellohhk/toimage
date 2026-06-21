@@ -6,6 +6,9 @@ export type PermissionCode =
   | 'users:ban'
   | 'users:unban'
   | 'credits:adjust'
+  | 'redeem_codes:view'
+  | 'redeem_codes:create'
+  | 'redeem_codes:disable'
   | 'jobs:view'
   | 'jobs:retry'
   | 'jobs:cancel'
@@ -19,6 +22,7 @@ export type PermissionCode =
   | 'products:create'
   | 'products:update'
   | 'products:disable'
+  | 'products:delete'
   | 'style_presets:view'
   | 'style_presets:create'
   | 'style_presets:update'
@@ -50,7 +54,14 @@ export const adminMenus: AdminMenuItem[] = [
   { key: 'assets', label: '资源管理', path: '/assets', permission: 'assets:view' },
   { key: 'payments', label: '支付订单', path: '/payments', permission: 'payments:view' },
   { key: 'products', label: '商品套餐', path: '/products', permission: 'products:view' },
+  { key: 'redeem-codes', label: '兑换码管理', path: '/redeem-codes', permission: 'redeem_codes:view' },
   { key: 'styles', label: '风格模板', path: '/styles', permission: 'style_presets:view' },
+  {
+    key: 'feature-credit-configs',
+    label: '积分消耗设置',
+    path: '/feature-credit-configs',
+    permission: 'configs:view',
+  },
   { key: 'configs', label: '系统配置', path: '/configs', permission: 'configs:view' },
   {
     key: 'announcements',

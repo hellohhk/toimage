@@ -90,3 +90,9 @@ class AdminProductResponse(BaseModel):
     model_config = _admin_product_config
 
     product: AdminProductPayload
+
+
+class AdminProductDeleteResponse(BaseModel):
+    model_config = _admin_product_config
+
+    product: AdminProductPayload

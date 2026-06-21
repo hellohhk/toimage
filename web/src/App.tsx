@@ -7,6 +7,7 @@ import {
   CreditCard,
   Download,
   Eraser,
+  Gift,
   History,
   Image as ImageIcon,
   Paintbrush,
@@ -24,26 +25,37 @@ import {
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api, authStorage } from './api';
 import { assetFilename, getImageDimensions, saveBlob } from './fileUtils';
+import {
+  DEFAULT_FEATURE_CONFIGS,
+  FEATURE_KEYS,
+  GENERATION_MODE_FEATURE_KEY,
+  MODE_LABELS,
+  featureCostLabel,
+  featureNameLabel,
+  getDefaultFeatureConfig,
+} from './features';
 import { formatCredits, formatDateTime, formatPrice, jobStatusLabel, jobTypeLabel } from './format';
 import {
   appendPrompt,
+  buildEditPrompt,
   buildGeneralPrompt,
-  buildImageToImagePrompt,
   buildPosterPrompt,
   collectPromptBlocks,
+  emptyEditFields,
   emptyGeneralFields,
-  emptyImageToImageFields,
   emptyPosterFields,
 } from './promptBuilder';
 import type {
   BillingOrderStatus,
   CreditProduct,
   CreditTransaction,
+  EditPromptFields,
+  FeatureCreditConfig,
   GenerationMode,
   GeneralPromptFields,
-  ImageToImagePromptFields,
   JobAsset,
   JobModel,
+  JobStatus,
   PageKey,
   PosterPromptFields,
   ProductsResponse,
@@ -68,6 +80,35 @@ const navItems: Array<{ key: PageKey; label: string; icon: typeof Palette }> = [
   { key: 'settings', label: '设置', icon: Settings },
 ];
 
+const ACTIVE_JOB_STORAGE_KEY = 'image_agent_web_active_job_id';
+const RUNNING_JOB_STATUSES = new Set<JobStatus>(['pending', 'queued', 'processing']);
+const TERMINAL_JOB_STATUSES = new Set<JobStatus>(['succeeded', 'failed', 'canceled', 'refunded']);
+
+function isRunningJobStatus(status: JobStatus): boolean {
+  return RUNNING_JOB_STATUSES.has(status);
+}
+
+function isTerminalJobStatus(status: JobStatus): boolean {
+  return TERMINAL_JOB_STATUSES.has(status);
+}
+
+function persistActiveJobId(jobId: string | null): void {
+  if (jobId) {
+    localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, jobId);
+  } else {
+    localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+  }
+}
+
+function historyOutputPlaceholder(status: JobStatus): string {
+  if (status === 'pending' || status === 'queued') return '排队中';
+  if (status === 'processing') return '生成中';
+  if (status === 'failed') return '生成失败';
+  if (status === 'canceled') return '已取消';
+  if (status === 'refunded') return '已退款';
+  return '暂无输出';
+}
+
 function App() {
   const [activePage, setActivePage] = useState<PageKey>('create');
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -78,6 +119,10 @@ function App() {
   const [currentJob, setCurrentJob] = useState<JobModel | null>(null);
   const [activeGenerationJobId, setActiveGenerationJobId] = useState<string | null>(null);
   const [trackedJobIds, setTrackedJobIds] = useState<string[]>([]);
+  const currentJobRef = useRef<JobModel | null>(null);
+  const activeGenerationJobIdRef = useRef<string | null>(null);
+  const [featureConfigs, setFeatureConfigs] = useState<Record<string, FeatureCreditConfig>>(DEFAULT_FEATURE_CONFIGS);
+  const [featureConfigsError, setFeatureConfigsError] = useState('');
   const [products, setProducts] = useState<ProductsResponse>({ credit_products: [], subscription_products: [] });
   const [transactions, setTransactions] = useState<CreditTransaction[]>([]);
   const [pendingOrder, setPendingOrder] = useState<BillingOrderStatus | null>(null);
@@ -86,6 +131,14 @@ function App() {
     setToast(message);
     window.setTimeout(() => setToast(''), 3200);
   }, []);
+
+  useEffect(() => {
+    currentJobRef.current = currentJob;
+  }, [currentJob]);
+
+  useEffect(() => {
+    activeGenerationJobIdRef.current = activeGenerationJobId;
+  }, [activeGenerationJobId]);
 
   const refreshMe = useCallback(async () => {
     if (!authStorage.getAccessToken()) {
@@ -109,11 +162,16 @@ function App() {
     try {
       const data = await api.listJobs({ limit: 24 });
       setJobs(data.jobs);
-      const processingIds = data.jobs
-        .filter((job) => ['pending', 'queued', 'processing'].includes(job.status))
-        .map((job) => job.id);
+      const runningJobs = data.jobs.filter((job) => isRunningJobStatus(job.status));
+      const processingIds = runningJobs.map((job) => job.id);
       if (processingIds.length > 0) {
         setTrackedJobIds((previous) => [...new Set([...previous, ...processingIds])]);
+      }
+      if (!currentJobRef.current && !activeGenerationJobIdRef.current && runningJobs.length > 0) {
+        const latestRunningJob = runningJobs[0];
+        setCurrentJob(latestRunningJob);
+        setActiveGenerationJobId(latestRunningJob.id);
+        persistActiveJobId(latestRunningJob.id);
       }
     } catch (error) {
       showToast(errorMessage(error));
@@ -133,10 +191,25 @@ function App() {
     }
   }, [showToast]);
 
+  const loadFeatureConfigs = useCallback(async () => {
+    try {
+      const data = await api.featureCreditConfigs();
+      setFeatureConfigs({
+        ...DEFAULT_FEATURE_CONFIGS,
+        ...Object.fromEntries(data.map((item) => [item.featureKey, item])),
+      });
+      setFeatureConfigsError('');
+    } catch {
+      setFeatureConfigs(DEFAULT_FEATURE_CONFIGS);
+      setFeatureConfigsError('功能积分配置加载失败，已使用默认值');
+    }
+  }, []);
+
   useEffect(() => {
     refreshMe();
     loadBilling();
-  }, [loadBilling, refreshMe]);
+    loadFeatureConfigs();
+  }, [loadBilling, loadFeatureConfigs, refreshMe]);
 
   useEffect(() => {
     if (user) {
@@ -146,9 +219,38 @@ function App() {
   }, [loadBilling, loadJobs, user]);
 
   useEffect(() => {
+    if (!user || !authStorage.getAccessToken()) return;
+    const jobId = localStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+    if (!jobId) return;
+
+    let stopped = false;
+    const restoreActiveJob = async () => {
+      try {
+        const job = await api.getJob(jobId);
+        if (stopped) return;
+        setCurrentJob(job);
+        setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
+        if (isRunningJobStatus(job.status)) {
+          setActiveGenerationJobId(job.id);
+          setTrackedJobIds((previous) => [job.id, ...previous.filter((id) => id !== job.id)]);
+          persistActiveJobId(job.id);
+        } else {
+          setActiveGenerationJobId(null);
+          persistActiveJobId(null);
+        }
+      } catch {
+        if (!stopped) persistActiveJobId(null);
+      }
+    };
+    restoreActiveJob();
+    return () => {
+      stopped = true;
+    };
+  }, [user]);
+
+  useEffect(() => {
     if (trackedJobIds.length === 0 || !authStorage.getAccessToken()) return;
     let stopped = false;
-    const terminal = new Set(['succeeded', 'failed', 'canceled', 'refunded']);
 
     const tick = async () => {
       const nextTrackedIds: string[] = [];
@@ -158,9 +260,11 @@ function App() {
           if (stopped) return;
           setCurrentJob((current) => (current?.id === job.id || activeGenerationJobId === job.id ? job : current));
           setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
-          if (!terminal.has(job.status)) {
+          if (!isTerminalJobStatus(job.status)) {
             nextTrackedIds.push(jobId);
           } else if (job.id === activeGenerationJobId) {
+            setActiveGenerationJobId(null);
+            persistActiveJobId(null);
             if (job.status === 'succeeded') showToast('生成成功');
             if (job.status === 'failed') showToast(job.error_message || '生成失败');
           }
@@ -215,9 +319,13 @@ function App() {
 
   const handleLogout = async () => {
     await api.logout();
+    persistActiveJobId(null);
+    localStorage.removeItem('image_agent_web_pending_order');
     setUser(null);
     setJobs([]);
     setCurrentJob(null);
+    setActiveGenerationJobId(null);
+    setTrackedJobIds([]);
     showToast('已退出登录');
   };
 
@@ -233,20 +341,17 @@ function App() {
     }
   };
 
-  const latestOutput = currentJob?.output_assets?.find((asset) => asset.public_url) || currentJob?.output_assets?.[0];
-  const activePreviewOutput = currentJob?.id === activeGenerationJobId && currentJob.status === 'succeeded' ? latestOutput : null;
-  const recentImages = jobs.flatMap((job) => job.output_assets).filter((asset) => asset.public_url).slice(0, 8);
+  const latestOutput = currentJob?.output_assets?.find((asset) => asset.asset_id) || currentJob?.output_assets?.[0];
+  const activePreviewOutput = currentJob?.status === 'succeeded' ? latestOutput : null;
+  const recentImages = jobs.flatMap((job) => job.output_assets).filter((asset) => asset.asset_id).slice(0, 8);
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            <span />
-            <span />
-          </div>
+          <img alt="" aria-hidden="true" className="brand-logo" src="/assets/app_logo_gradient.png" />
           <div>
-            <strong>星绘 AI</strong>
+            <strong>随心image</strong>
             <small>创作工作台</small>
           </div>
         </div>
@@ -340,11 +445,14 @@ function App() {
             onCreateJob={(job) => {
               setCurrentJob(job);
               setActiveGenerationJobId(job.id);
+              persistActiveJobId(job.id);
               setTrackedJobIds((previous) => [job.id, ...previous.filter((id) => id !== job.id)]);
               setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
             }}
             onDownload={handleDownload}
             onGoHistory={() => setActivePage('history')}
+            featureConfigs={featureConfigs}
+            featureConfigsError={featureConfigsError}
             requireLogin={requireLogin}
             showToast={showToast}
           />
@@ -386,7 +494,15 @@ function App() {
           />
         )}
 
-        {activePage === 'settings' && <SettingsPage onLogout={handleLogout} />}
+        {activePage === 'settings' && (
+          <SettingsPage
+            user={user}
+            requireLogin={requireLogin}
+            refreshMe={refreshMe}
+            loadBilling={loadBilling}
+            showToast={showToast}
+          />
+        )}
       </main>
 
       {authOpen && (
@@ -405,6 +521,11 @@ function App() {
   );
 }
 
+function displayJobType(job: JobModel): string {
+  const featureKey = job.metadata?.feature_key;
+  return jobTypeLabel(typeof featureKey === 'string' ? featureKey : job.type);
+}
+
 interface CreatePageProps {
   currentJob: JobModel | null;
   latestOutput?: JobAsset | null;
@@ -412,6 +533,8 @@ interface CreatePageProps {
   onCreateJob: (job: JobModel) => void;
   onDownload: (asset?: JobAsset | null) => void;
   onGoHistory: () => void;
+  featureConfigs: Record<string, FeatureCreditConfig>;
+  featureConfigsError: string;
   requireLogin: () => boolean;
   showToast: (message: string) => void;
 }
@@ -423,15 +546,16 @@ function CreatePage({
   onCreateJob,
   onDownload,
   onGoHistory,
+  featureConfigs,
+  featureConfigsError,
   requireLogin,
   showToast,
 }: CreatePageProps) {
   const [mode, setMode] = useState<GenerationMode>('poster');
   const [prompt, setPrompt] = useState('');
-  const [negativePrompt, setNegativePrompt] = useState('');
   const [helperOpen, setHelperOpen] = useState(true);
   const [generalFields, setGeneralFields] = useState<GeneralPromptFields>(emptyGeneralFields);
-  const [imageFields, setImageFields] = useState<ImageToImagePromptFields>(emptyImageToImageFields);
+  const [editFields, setEditFields] = useState<EditPromptFields>(emptyEditFields);
   const [posterFields, setPosterFields] = useState<PosterPromptFields>(emptyPosterFields);
   const [aspectRatio, setAspectRatio] = useState('3:4');
   const [imageSize, setImageSize] = useState('1024x1365');
@@ -443,7 +567,20 @@ function CreatePage({
   const [editImageInfo, setEditImageInfo] = useState<{ width: number; height: number; url: string } | null>(null);
   const [maskStrokes, setMaskStrokes] = useState<MaskStroke[]>([]);
   const [brushSize, setBrushSize] = useState(36);
+  const [oldPhotoFile, setOldPhotoFile] = useState<File | null>(null);
+  const [oldPhotoInfo, setOldPhotoInfo] = useState<{ width: number; height: number; url: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const modeFeatureKey = GENERATION_MODE_FEATURE_KEY[mode];
+  const modeFeatureConfig = featureConfigs[modeFeatureKey] || getDefaultFeatureConfig(modeFeatureKey);
+  const textToImageConfig = featureConfigs[FEATURE_KEYS.textToImage] || getDefaultFeatureConfig(FEATURE_KEYS.textToImage);
+  const imageToImageConfig = featureConfigs[FEATURE_KEYS.imageToImage] || getDefaultFeatureConfig(FEATURE_KEYS.imageToImage);
+  const inpaintConfig = featureConfigs[FEATURE_KEYS.inpaint] || getDefaultFeatureConfig(FEATURE_KEYS.inpaint);
+  const posterConfig = featureConfigs[FEATURE_KEYS.posterDesign] || getDefaultFeatureConfig(FEATURE_KEYS.posterDesign);
+  const oldPhotoConfig = featureConfigs[FEATURE_KEYS.oldPhotoRestore] || getDefaultFeatureConfig(FEATURE_KEYS.oldPhotoRestore);
+  const usesReferenceFiles = mode === 'image_to_image';
+  const showAssetPanel =
+    mode !== 'old_photo_restore' && (usesReferenceFiles || mode === 'edit_image' || referencePreviewUrls.length > 0);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -480,25 +617,37 @@ function CreatePage({
     };
   }, [editFile, showToast]);
 
+  useEffect(() => {
+    if (!oldPhotoFile) {
+      setOldPhotoInfo(null);
+      return;
+    }
+    let revoked = false;
+    const url = URL.createObjectURL(oldPhotoFile);
+    getImageDimensions(oldPhotoFile)
+      .then((dimensions) => {
+        if (!revoked) setOldPhotoInfo({ ...dimensions, url });
+      })
+      .catch(() => {
+        if (!revoked) showToast('无法读取老照片尺寸，请换一张图片');
+      });
+    return () => {
+      revoked = true;
+      URL.revokeObjectURL(url);
+    };
+  }, [oldPhotoFile, showToast]);
+
+  const helperMode = mode === 'edit_image' ? 'edit_image' : mode === 'poster' ? 'poster' : 'general';
+
   const generatedHelperPrompt = useMemo(() => {
-    const parts = [
-      buildGeneralPrompt(generalFields),
-      mode === 'image_to_image' || mode === 'edit_image' ? buildImageToImagePrompt(imageFields) : '',
-      mode === 'poster' ? buildPosterPrompt(posterFields) : '',
-    ].filter((part) => part.trim());
-    return parts.join(' ');
-  }, [generalFields, imageFields, mode, posterFields]);
+    if (helperMode === 'edit_image') return buildEditPrompt(editFields);
+    if (helperMode === 'poster') return buildPosterPrompt(posterFields);
+    return buildGeneralPrompt(generalFields);
+  }, [editFields, generalFields, helperMode, posterFields]);
 
   const promptBlocks = useMemo(
-    () =>
-      collectPromptBlocks(
-        generalFields,
-        imageFields,
-        posterFields,
-        mode === 'image_to_image' || mode === 'edit_image',
-        mode === 'poster',
-      ),
-    [generalFields, imageFields, mode, posterFields],
+    () => collectPromptBlocks(generalFields, editFields, posterFields, helperMode),
+    [editFields, generalFields, helperMode, posterFields],
   );
 
   const handleGeneratePrompt = () => {
@@ -518,9 +667,13 @@ function CreatePage({
   };
 
   const handleClearHelpers = () => {
-    setGeneralFields(emptyGeneralFields);
-    setImageFields(emptyImageToImageFields);
-    setPosterFields(emptyPosterFields);
+    if (helperMode === 'edit_image') {
+      setEditFields(emptyEditFields);
+    } else if (helperMode === 'poster') {
+      setPosterFields(emptyPosterFields);
+    } else {
+      setGeneralFields(emptyGeneralFields);
+    }
   };
 
   const handleReferenceFiles = (event: ChangeEvent<HTMLInputElement>) => {
@@ -543,15 +696,34 @@ function CreatePage({
     setMaskStrokes([]);
   };
 
+  const handleOldPhotoFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0] || null;
+    event.target.value = '';
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      showToast('仅支持 PNG、JPEG、WebP 老照片');
+      return;
+    }
+    setOldPhotoFile(file);
+  };
+
   const handleSubmit = async () => {
     if (!requireLogin()) return;
+    if (!modeFeatureConfig.enabled) {
+      showToast('该功能暂未开放');
+      return;
+    }
     const finalPrompt = prompt.trim();
-    if (!finalPrompt) {
+    if (mode !== 'old_photo_restore' && !finalPrompt) {
       showToast('请填写提示词，或先使用提示词助手生成');
       return;
     }
-    if (mode === 'image_to_image' && referenceFiles.length === 0) {
-      showToast('图生图需要上传至少一张参考图');
+    if (mode === 'old_photo_restore' && (!oldPhotoFile || !oldPhotoInfo)) {
+      showToast('请先上传需要修复的老照片');
+      return;
+    }
+    if (usesReferenceFiles && referenceFiles.length === 0) {
+      showToast('请先上传至少一张参考图');
       return;
     }
     if (mode === 'edit_image') {
@@ -575,11 +747,26 @@ function CreatePage({
         quality,
         result_count: resultCount,
         output_format: 'png',
+        feature_key: modeFeatureKey,
       };
-      if (negativePrompt.trim()) commonPayload.negative_prompt = negativePrompt.trim();
       if (promptBlocks) commonPayload.prompt_blocks = promptBlocks;
 
-      if (mode === 'image_to_image') {
+      if (mode === 'old_photo_restore') {
+        const dimensions = oldPhotoInfo!;
+        const uploaded = await api.uploadAsset({
+          file: oldPhotoFile!,
+          type: 'reference',
+          width: dimensions.width,
+          height: dimensions.height,
+        });
+        job = await api.createOldPhotoRestoreJob({
+          image_asset_id: uploaded.asset_id,
+          image_size: '1024x1024',
+          quality,
+          result_count: 1,
+          feature_key: FEATURE_KEYS.oldPhotoRestore,
+        });
+      } else if (usesReferenceFiles) {
         const uploadedIds = [];
         for (const file of referenceFiles) {
           const dimensions = await getImageDimensions(file);
@@ -610,10 +797,11 @@ function CreatePage({
           image_asset_id: original.asset_id,
           mask_asset_id: mask.asset_id,
           prompt: finalPrompt,
-          negative_prompt: negativePrompt.trim() || undefined,
+          prompt_blocks: promptBlocks,
           size: 'auto',
           quality: quality === 'high' ? 'medium' : quality,
           result_count: resultCount,
+          feature_key: FEATURE_KEYS.inpaint,
         });
       } else {
         job = await api.createTextToImageJob(commonPayload);
@@ -633,20 +821,33 @@ function CreatePage({
       <div className="workspace-grid">
         <section className="creator-column">
           <div className="mode-tabs">
-            <button className={mode === 'text_to_image' ? 'active' : ''} onClick={() => setMode('text_to_image')} type="button">
-              文生图
-            </button>
-            <button className={mode === 'image_to_image' ? 'active' : ''} onClick={() => setMode('image_to_image')} type="button">
-              图生图
-            </button>
-            <button className={mode === 'edit_image' ? 'active' : ''} onClick={() => setMode('edit_image')} type="button">
-              局部编辑
-            </button>
-            <button className={mode === 'poster' ? 'active' : ''} onClick={() => setMode('poster')} type="button">
-              海报设计
-            </button>
+            {([
+              ['text_to_image', textToImageConfig],
+              ['image_to_image', imageToImageConfig],
+              ['edit_image', inpaintConfig],
+              ['poster', posterConfig],
+              ['old_photo_restore', oldPhotoConfig],
+            ] as Array<[GenerationMode, FeatureCreditConfig]>).map(([itemMode, config]) => (
+              <button
+                className={`${mode === itemMode ? 'active' : ''} ${config.enabled ? '' : 'disabled-mode'}`}
+                key={itemMode}
+                onClick={() => {
+                  if (!config.enabled) {
+                    showToast('该功能暂未开放');
+                    return;
+                  }
+                  setMode(itemMode);
+                }}
+                title={config.enabled ? `${featureCostLabel(config)} / 次` : '该功能暂未开放'}
+                type="button"
+              >
+                <span>{MODE_LABELS[itemMode]}</span>
+                <small>{config.enabled ? featureCostLabel(config) : '暂未开放'}</small>
+              </button>
+            ))}
           </div>
 
+          {mode !== 'old_photo_restore' && (
           <label className="prompt-box">
             <textarea
               maxLength={4000}
@@ -656,18 +857,12 @@ function CreatePage({
             />
             <span>{prompt.length} / 4000</span>
           </label>
+          )}
 
+          {showAssetPanel && (
           <section className="panel compact-panel">
             <div className="inline-grid">
-              <label>
-                负面提示词
-                <input
-                  onChange={(event) => setNegativePrompt(event.target.value)}
-                  placeholder="例如：低清晰度、变形、错误文字、商标"
-                  value={negativePrompt}
-                />
-              </label>
-              {mode === 'image_to_image' && (
+              {usesReferenceFiles && (
                 <label>
                   参考图片
                   <span className="upload-button">
@@ -699,6 +894,15 @@ function CreatePage({
               </div>
             )}
           </section>
+          )}
+
+          {mode === 'old_photo_restore' && (
+            <OldPhotoRestorePanel
+              imageInfo={oldPhotoInfo}
+              onFileChange={handleOldPhotoFile}
+              onRemove={() => setOldPhotoFile(null)}
+            />
+          )}
 
           {mode === 'edit_image' && (
             <MaskEditor
@@ -712,23 +916,27 @@ function CreatePage({
             />
           )}
 
-          <PromptHelper
-            generalFields={generalFields}
-            imageFields={imageFields}
-            isOpen={helperOpen}
-            mode={mode}
-            onAppend={handleAppendPrompt}
-            onClear={handleClearHelpers}
-            onGenerate={handleGeneratePrompt}
-            onToggle={() => setHelperOpen((value) => !value)}
-            posterFields={posterFields}
-            setGeneralFields={setGeneralFields}
-            setImageFields={setImageFields}
-            setPosterFields={setPosterFields}
-          />
+          {mode !== 'old_photo_restore' && (
+            <PromptHelper
+              editFields={editFields}
+              helperMode={helperMode}
+              generalFields={generalFields}
+              isOpen={helperOpen}
+              onAppend={handleAppendPrompt}
+              onClear={handleClearHelpers}
+              onGenerate={handleGeneratePrompt}
+              onToggle={() => setHelperOpen((value) => !value)}
+              posterFields={posterFields}
+              setEditFields={setEditFields}
+              setGeneralFields={setGeneralFields}
+              setPosterFields={setPosterFields}
+            />
+          )}
 
-          <section className={`panel generation-bar ${mode === 'edit_image' ? 'edit-generation-bar' : ''}`}>
-            {mode !== 'edit_image' && (
+          <FeatureCreditNotice config={modeFeatureConfig} error={featureConfigsError} />
+
+          <section className={`panel generation-bar ${mode === 'edit_image' ? 'edit-generation-bar' : ''} ${mode === 'old_photo_restore' ? 'old-photo-generation-bar' : ''}`}>
+            {mode !== 'edit_image' && mode !== 'old_photo_restore' && (
               <>
                 <label>
                   画面比例
@@ -752,6 +960,7 @@ function CreatePage({
                 </label>
               </>
             )}
+            {mode !== 'old_photo_restore' && (
             <label>
               生成质量
               <select onChange={(event) => setQuality(event.target.value)} value={quality}>
@@ -759,6 +968,8 @@ function CreatePage({
                 <option value="standard">标准</option>
               </select>
             </label>
+            )}
+            {mode !== 'old_photo_restore' && (
             <label>
               生成数量
               <div className="stepper">
@@ -771,17 +982,18 @@ function CreatePage({
                 </button>
               </div>
             </label>
-            <button className="generate-button" disabled={submitting} onClick={handleSubmit} type="button">
+            )}
+            <button className="generate-button" disabled={submitting || !modeFeatureConfig.enabled} onClick={handleSubmit} type="button">
               {submitting ? <Loader2 className="spin" size={18} /> : <Sparkles size={18} />}
-              {submitting ? '生成中' : '生成图片'}
+              {submitting ? '生成中' : mode === 'old_photo_restore' ? '开始修复' : '生成图片'}
             </button>
           </section>
         </section>
 
         <aside className="preview-column">
           <div className="preview-image">
-            {latestOutput?.public_url ? (
-              <InstantImage alt="生成结果预览" src={latestOutput.public_url} />
+            {latestOutput?.asset_id ? (
+              <AssetImage alt="生成结果预览" asset={latestOutput} />
             ) : (
               <div className="preview-placeholder">
                 <Sparkles size={36} />
@@ -789,6 +1001,12 @@ function CreatePage({
               </div>
             )}
           </div>
+          {currentJob && (
+            <div className="result-meta">
+              <span>{displayJobType(currentJob)}</span>
+              <b>{jobStatusLabel(currentJob.status)}</b>
+            </div>
+          )}
           <div className="preview-actions">
             <button onClick={() => onDownload(latestOutput)} type="button">
               <Download size={16} />
@@ -799,8 +1017,8 @@ function CreatePage({
               重新生成
             </button>
             <button
-              disabled={!latestOutput?.public_url}
-              onClick={() => latestOutput?.public_url && setMode('image_to_image')}
+              disabled={!latestOutput?.asset_id}
+              onClick={() => latestOutput?.asset_id && setMode('image_to_image')}
               type="button"
             >
               <ImageIcon size={16} />
@@ -817,7 +1035,7 @@ function CreatePage({
             <div className="thumb-grid">
               {recentImages.map((asset) => (
                 <button key={asset.asset_id} onClick={() => asset.asset_id && onDownload(asset)} type="button">
-                  <InstantImage alt="最近作品" src={asset.public_url} />
+                  <AssetImage alt="最近作品" asset={asset} />
                 </button>
               ))}
             </div>
@@ -831,13 +1049,13 @@ function CreatePage({
 }
 
 interface PromptHelperProps {
-  mode: GenerationMode;
   isOpen: boolean;
+  helperMode: 'general' | 'edit_image' | 'poster';
   generalFields: GeneralPromptFields;
-  imageFields: ImageToImagePromptFields;
+  editFields: EditPromptFields;
   posterFields: PosterPromptFields;
   setGeneralFields: (fields: GeneralPromptFields) => void;
-  setImageFields: (fields: ImageToImagePromptFields) => void;
+  setEditFields: (fields: EditPromptFields) => void;
   setPosterFields: (fields: PosterPromptFields) => void;
   onToggle: () => void;
   onGenerate: () => void;
@@ -995,14 +1213,154 @@ function MaskEditor({
   );
 }
 
+const STYLE_PRESETS = [
+  '写实摄影风格',
+  '动漫插画风格',
+  '赛博朋克风格',
+  '油画风格',
+  '水彩插画风格',
+  '3D 渲染风格',
+  '商业海报设计风格',
+  '极简高级风格',
+  '国风插画风格',
+  '电影感风格',
+];
+
+const COMPOSITION_PRESETS = [
+  '居中构图',
+  '特写镜头',
+  '半身构图',
+  '全身构图',
+  '对称构图',
+  '俯视角',
+  '低角度仰拍',
+  '主体位于画面左侧，右侧留白',
+  '主体位于画面中央，背景简洁',
+  '海报式构图，预留文字区域',
+];
+
+const LIGHTING_MOOD_PRESETS = [
+  '柔和自然光，温暖氛围',
+  '电影感灯光，高级质感',
+  '霓虹灯光，未来科技感',
+  '清晨阳光，清新明亮',
+  '暖色调，温馨舒适',
+  '冷色调，安静高级',
+  '暗调氛围，神秘感',
+  '梦幻光影，唯美氛围',
+  '高对比光影，视觉冲击强',
+  '干净明亮，商业产品摄影感',
+];
+
+const EDIT_BLEND_PRESETS = [
+  '与原图自然融合',
+  '保持原图光影一致',
+  '保持原图材质和纹理一致',
+  '保持真实摄影质感',
+  '保持动漫插画质感',
+  '边缘过渡自然，不留明显编辑痕迹',
+  '与周围环境颜色协调',
+  '保持原图风格不变',
+];
+
+const EDIT_STRENGTH_PRESETS = [
+  '轻微调整，尽量保留原图细节',
+  '中等修改，保持整体自然',
+  '明显修改，但不要影响未选中区域',
+  '只修改选中区域，其它区域完全不变',
+];
+
+const POSTER_STYLE_COLOR_PRESETS = [
+  '科技感风格，蓝紫渐变配色',
+  '简洁高级风格，黑白灰配色',
+  '商业促销风格，红金配色',
+  '清新自然风格，绿色系配色',
+  '可爱插画风格，粉色系配色',
+  '轻奢质感风格，黑金配色',
+  '国潮风格，红色与金色配色',
+  '极简留白风格，莫兰迪色系',
+  '赛博朋克风格，霓虹蓝紫配色',
+  '电商活动风格，高对比醒目配色',
+];
+
+const POSTER_LAYOUT_PRESETS = [
+  '上方标题，下方主视觉',
+  '左侧主视觉，右侧文字区域',
+  '中心主体构图，四周留白',
+  '顶部预留大标题区域',
+  '底部预留按钮和活动信息区域',
+  '大面积留白，适合后期添加文字',
+  '电商促销布局，突出产品和优惠信息',
+  '社交媒体封面布局，标题醒目',
+  '对称构图，信息层级清晰',
+  '海报式构图，文字区域清晰可读',
+];
+
+function OldPhotoRestorePanel({
+  imageInfo,
+  onFileChange,
+  onRemove,
+}: {
+  imageInfo: { width: number; height: number; url: string } | null;
+  onFileChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onRemove: () => void;
+}) {
+  return (
+    <section className="panel old-photo-panel">
+      <div className="panel-title">
+        <div>
+          <WandSparkles className="spark" size={18} />
+          老照片修复
+        </div>
+        <span>自动修复老照片并自然彩色化</span>
+      </div>
+      <div className="old-photo-body">
+        <label className="old-photo-upload">
+          <Upload size={30} />
+          <strong>{imageInfo ? '重新上传老照片' : '上传老照片'}</strong>
+          <span>支持 PNG、JPEG、WebP，上传后即可开始修复。</span>
+          <input accept="image/png,image/jpeg,image/webp" onChange={onFileChange} type="file" />
+        </label>
+        <div className="old-photo-preview">
+          {imageInfo ? (
+            <>
+              <img alt="老照片预览" src={imageInfo.url} />
+              <div>
+                <span>{imageInfo.width} x {imageInfo.height}</span>
+                <button onClick={onRemove} type="button">移除图片</button>
+              </div>
+            </>
+          ) : (
+            <div className="old-photo-empty">
+              <ImageIcon size={28} />
+              <span>上传后在这里预览待修复图片</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function FeatureCreditNotice({ config, error }: { config: FeatureCreditConfig; error?: string }) {
+  return (
+    <div className={`feature-credit-notice ${config.enabled ? '' : 'disabled'}`}>
+      <span>
+        {config.featureName || config.featureKey}：{config.enabled ? `本次消耗 ${featureCostLabel(config)}` : '该功能暂未开放'}
+      </span>
+      {error && <small>{error}</small>}
+    </div>
+  );
+}
+
 function PromptHelper({
-  mode,
+  helperMode,
   isOpen,
   generalFields,
-  imageFields,
+  editFields,
   posterFields,
   setGeneralFields,
-  setImageFields,
+  setEditFields,
   setPosterFields,
   onToggle,
   onGenerate,
@@ -1012,12 +1370,19 @@ function PromptHelper({
   const updateGeneral = (key: keyof GeneralPromptFields, value: string) => {
     setGeneralFields({ ...generalFields, [key]: value });
   };
-  const updateImage = (key: keyof ImageToImagePromptFields, value: string) => {
-    setImageFields({ ...imageFields, [key]: value });
+  const updateEdit = (key: keyof EditPromptFields, value: string) => {
+    setEditFields({ ...editFields, [key]: value });
   };
-  const updatePoster = (key: keyof PosterPromptFields, value: string | boolean) => {
+  const updatePoster = (key: keyof PosterPromptFields, value: string) => {
     setPosterFields({ ...posterFields, [key]: value });
   };
+
+  const sectionTitle =
+    helperMode === 'edit_image'
+      ? '局部编辑字段，仅描述选中区域如何修改'
+      : helperMode === 'poster'
+        ? '海报设计字段，填写核心设计需求'
+        : '填写任意字段即可生成自然提示词';
 
   return (
     <section className="panel helper-panel">
@@ -1032,68 +1397,128 @@ function PromptHelper({
       </div>
       {isOpen && (
         <>
-          <div className="helper-section-title">通用图像字段</div>
+          <div className="helper-section-title">{sectionTitle}</div>
           <div className="helper-grid">
-            <TextField label="主体" onChange={(value) => updateGeneral('subject', value)} placeholder="例如：一款夏季新品饮料" value={generalFields.subject} />
-            <TextField label="动作 / 状态" onChange={(value) => updateGeneral('actionState', value)} placeholder="例如：置于冰块和水花中" value={generalFields.actionState} />
-            <TextField label="场景" onChange={(value) => updateGeneral('scene', value)} placeholder="例如：海边日落、城市天台" value={generalFields.scene} />
-            <TextField label="风格" onChange={(value) => updateGeneral('style', value)} placeholder="例如：现代、极简、高级感" value={generalFields.style} />
-            <TextField label="光线" onChange={(value) => updateGeneral('lighting', value)} placeholder="例如：柔和逆光、棚拍光" value={generalFields.lighting} />
-            <TextField label="镜头 / 构图" onChange={(value) => updateGeneral('cameraComposition', value)} placeholder="例如：中心构图、俯拍、特写" value={generalFields.cameraComposition} />
-            <TextField label="色彩情绪" onChange={(value) => updateGeneral('colorMood', value)} placeholder="例如：清爽蓝绿、暖橙色" value={generalFields.colorMood} />
-            <TextField label="细节" onChange={(value) => updateGeneral('details', value)} placeholder="例如：水珠、颗粒质感、细腻纹理" value={generalFields.details} />
-            <TextField label="质量" onChange={(value) => updateGeneral('quality', value)} placeholder="例如：高质量、商业摄影、细节丰富" value={generalFields.quality} />
-            <TextField label="避免内容" onChange={(value) => updateGeneral('negative', value)} placeholder="例如：变形、乱码文字、低清晰度" value={generalFields.negative} />
+            {helperMode === 'edit_image' ? (
+              <>
+                <TextField
+                  label="编辑目标"
+                  onChange={(value) => updateEdit('editGoal', value)}
+                  placeholder="例如：把选中区域改成白色长发 / 把天空改成晚霞 / 把衣服换成黑色西装"
+                  value={editFields.editGoal}
+                />
+                <TextField
+                  label="保持不变"
+                  onChange={(value) => updateEdit('keepUnchanged', value)}
+                  placeholder="例如：保持人物五官、表情、姿势、服装、背景、光影和整体构图不变"
+                  value={editFields.keepUnchanged}
+                />
+                <ComboTextField
+                  label="融合方式"
+                  onChange={(value) => updateEdit('blendMode', value)}
+                  options={EDIT_BLEND_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={editFields.blendMode}
+                />
+                <ComboTextField
+                  label="编辑强度"
+                  onChange={(value) => updateEdit('editStrength', value)}
+                  options={EDIT_STRENGTH_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={editFields.editStrength}
+                />
+                <TextField
+                  label="避免内容"
+                  onChange={(value) => updateEdit('negative', value)}
+                  placeholder="例如：避免改变未选中区域、避免脸部变形、避免边缘突兀、避免模糊、避免多余物体"
+                  value={editFields.negative}
+                />
+              </>
+            ) : helperMode === 'poster' ? (
+              <>
+                <TextField
+                  label="海报主题 / 用途"
+                  onChange={(value) => updatePoster('posterPurpose', value)}
+                  placeholder="例如：咖啡店新品促销 / AI 生图工具宣传 / 618 电商活动 / 课程招生海报"
+                  value={posterFields.posterPurpose}
+                />
+                <TextField
+                  label="主视觉"
+                  onChange={(value) => updatePoster('mainVisual', value)}
+                  placeholder="例如：一杯高级感冰咖啡 / 一台展示 AI 生图界面的手机 / 一个未来科技感机器人"
+                  value={posterFields.mainVisual}
+                />
+                <TextField
+                  label="标题文案"
+                  onChange={(value) => updatePoster('headline', value)}
+                  placeholder="例如：新品上市 / 限时优惠 / AI 创意生成 / 一句话生成高质量图片"
+                  value={posterFields.headline}
+                />
+                <ComboTextField
+                  label="风格配色"
+                  onChange={(value) => updatePoster('styleColor', value)}
+                  options={POSTER_STYLE_COLOR_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={posterFields.styleColor}
+                />
+                <ComboTextField
+                  label="版式布局"
+                  onChange={(value) => updatePoster('layout', value)}
+                  options={POSTER_LAYOUT_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={posterFields.layout}
+                />
+                <TextField
+                  label="避免内容"
+                  onChange={(value) => updatePoster('negative', value)}
+                  placeholder="例如：避免文字乱码、排版混乱、主体遮挡文字区域、低清晰度、水印、logo"
+                  value={posterFields.negative}
+                />
+              </>
+            ) : (
+              <>
+                <TextField
+                  label="主体"
+                  onChange={(value) => updateGeneral('subject', value)}
+                  placeholder="例如：一位穿白色连衣裙的年轻女性 / 一只可爱的橘猫 / 一辆未来感跑车"
+                  value={generalFields.subject}
+                />
+                <TextField
+                  label="场景"
+                  onChange={(value) => updateGeneral('scene', value)}
+                  placeholder="例如：在清晨的花园中 / 在雨夜的东京街头 / 在简洁的白色摄影棚里"
+                  value={generalFields.scene}
+                />
+                <ComboTextField
+                  label="风格"
+                  onChange={(value) => updateGeneral('style', value)}
+                  options={STYLE_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={generalFields.style}
+                />
+                <ComboTextField
+                  label="构图"
+                  onChange={(value) => updateGeneral('composition', value)}
+                  options={COMPOSITION_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={generalFields.composition}
+                />
+                <ComboTextField
+                  label="光影氛围"
+                  onChange={(value) => updateGeneral('lightingMood', value)}
+                  options={LIGHTING_MOOD_PRESETS}
+                  placeholder="可手动输入，或点击右侧箭头选择预设"
+                  value={generalFields.lightingMood}
+                />
+                <TextField
+                  label="避免内容"
+                  onChange={(value) => updateGeneral('negative', value)}
+                  placeholder="例如：避免模糊、低清晰度、手部变形、多余文字、水印、logo"
+                  value={generalFields.negative}
+                />
+              </>
+            )}
           </div>
-
-          {(mode === 'image_to_image' || mode === 'edit_image') && (
-            <>
-              <div className="helper-section-title">{mode === 'edit_image' ? '局部编辑字段' : '图生图字段'}</div>
-              <div className="helper-grid">
-                <TextField label="编辑目标" onChange={(value) => updateImage('editGoal', value)} placeholder="例如：改成夏季促销海报风格" value={imageFields.editGoal} />
-                <TextField label="保持不变" onChange={(value) => updateImage('keepUnchanged', value)} placeholder="例如：主体轮廓、人物姿态、产品结构" value={imageFields.keepUnchanged} />
-                <TextField label="改变目标" onChange={(value) => updateImage('changeTarget', value)} placeholder="例如：背景、配色、装饰元素" value={imageFields.changeTarget} />
-                <TextField label="参考风格" onChange={(value) => updateImage('referenceStyle', value)} placeholder="例如：水彩、真实摄影、扁平插画" value={imageFields.referenceStyle} />
-                <TextField label="场景变化" onChange={(value) => updateImage('sceneChange', value)} placeholder="例如：换成海边或室内展台" value={imageFields.sceneChange} />
-                <TextField label="光线变化" onChange={(value) => updateImage('lightingChange', value)} placeholder="例如：更明亮、更有夏日阳光" value={imageFields.lightingChange} />
-                <TextField label="细节" onChange={(value) => updateImage('details', value)} placeholder="例如：保留边缘干净，提升质感" value={imageFields.details} />
-                <TextField label="相似度要求" onChange={(value) => updateImage('similarityRequirement', value)} placeholder="例如：保持 70% 原图结构" value={imageFields.similarityRequirement} />
-                <TextField label="避免内容" onChange={(value) => updateImage('negative', value)} placeholder="例如：不要改变人物脸部，不要加文字" value={imageFields.negative} />
-              </div>
-            </>
-          )}
-
-          {mode === 'poster' && (
-            <>
-              <div className="helper-section-title">海报设计字段</div>
-              <div className="helper-grid">
-                <TextField label="海报用途" onChange={(value) => updatePoster('purpose', value)} placeholder="例如：夏季活动、产品发布、课程招募" value={posterFields.purpose} />
-                <TextField label="主题 / 关键信息" onChange={(value) => updatePoster('theme', value)} placeholder="例如：清凉一夏，限时优惠" value={posterFields.theme} />
-                <TextField label="目标受众" onChange={(value) => updatePoster('audience', value)} placeholder="例如：年轻白领、学生、设计师" value={posterFields.audience} />
-                <TextField label="主视觉" onChange={(value) => updatePoster('mainVisual', value)} placeholder="例如：山脉、城市天际线、产品特写" value={posterFields.mainVisual} />
-                <TextField label="海报风格" onChange={(value) => updatePoster('style', value)} placeholder="例如：极简、现代、复古、国潮" value={posterFields.style} />
-                <TextField label="配色" onChange={(value) => updatePoster('colors', value)} placeholder="例如：蓝绿清爽、橙色活力、黑金高级" value={posterFields.colors} />
-                <TextField label="布局" onChange={(value) => updatePoster('layout', value)} placeholder="例如：上方标题、中间主视觉、底部行动按钮" value={posterFields.layout} />
-                <TextField label="比例 / 用途" onChange={(value) => updatePoster('aspectRatio', value)} placeholder="例如：竖版 3:4，小红书封面" value={posterFields.aspectRatio} />
-                <TextField label="标题" onChange={(value) => updatePoster('headline', value)} placeholder="例如：写下核心标题，仅作排版参考" value={posterFields.headline} />
-                <TextField label="副标题" onChange={(value) => updatePoster('subheadline', value)} placeholder="例如：补充说明或卖点" value={posterFields.subheadline} />
-                <TextField label="行动按钮" onChange={(value) => updatePoster('cta', value)} placeholder="例如：立即了解、马上报名" value={posterFields.cta} />
-                <TextField label="预留文字区域" onChange={(value) => updatePoster('reserveTextArea', value)} placeholder="例如：顶部居中、右下角、底部横条" value={posterFields.reserveTextArea} />
-                <label className="toggle-field">
-                  仅生成背景
-                  <button
-                    className={`toggle-button ${posterFields.backgroundOnly ? 'on' : ''}`}
-                    onClick={() => updatePoster('backgroundOnly', !posterFields.backgroundOnly)}
-                    type="button"
-                  >
-                    <span />
-                    不生成文字和标志
-                  </button>
-                </label>
-                <TextField label="避免内容" onChange={(value) => updatePoster('negative', value)} placeholder="例如：人物、商标、车辆、杂乱文字" value={posterFields.negative} />
-              </div>
-            </>
-          )}
 
           <div className="helper-actions">
             <button className="primary" onClick={onGenerate} type="button">
@@ -1134,6 +1559,63 @@ function TextField({
   );
 }
 
+function ComboTextField({
+  label,
+  value,
+  placeholder,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  placeholder: string;
+  options: string[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <label className="combo-field">
+      {label}
+      <span className="combo-input-wrap">
+        <input
+          onChange={(event) => onChange(event.target.value)}
+          onFocus={() => setOpen(false)}
+          placeholder={placeholder}
+          value={value}
+        />
+        <button
+          aria-label={`展开${label}预设`}
+          onClick={(event) => {
+            event.preventDefault();
+            setOpen((current) => !current);
+          }}
+          type="button"
+        >
+          <ChevronDown size={16} />
+        </button>
+      </span>
+      {open && (
+        <div className="combo-options">
+          {options.map((option) => (
+            <button
+              key={option}
+              onClick={(event) => {
+                event.preventDefault();
+                onChange(option);
+                setOpen(false);
+              }}
+              type="button"
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      )}
+    </label>
+  );
+}
+
 function InstantImage({
   src,
   alt,
@@ -1170,6 +1652,53 @@ function InstantImage({
   return <img alt={alt} className={className} src={loadedSrc} />;
 }
 
+function AssetImage({
+  asset,
+  alt,
+  className,
+}: {
+  asset?: JobAsset | null;
+  alt: string;
+  className?: string;
+}) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const assetId = asset?.asset_id;
+
+  useEffect(() => {
+    if (!assetId) {
+      setObjectUrl(null);
+      setFailed(false);
+      return;
+    }
+
+    let canceled = false;
+    let nextUrl: string | null = null;
+    setObjectUrl(null);
+    setFailed(false);
+
+    api
+      .downloadAsset(assetId)
+      .then((blob) => {
+        if (canceled) return;
+        nextUrl = URL.createObjectURL(blob);
+        setObjectUrl(nextUrl);
+      })
+      .catch(() => {
+        if (!canceled) setFailed(true);
+      });
+
+    return () => {
+      canceled = true;
+      if (nextUrl) URL.revokeObjectURL(nextUrl);
+    };
+  }, [assetId]);
+
+  if (failed) return <div className={`image-skeleton image-load-failed ${className || ''}`}>预览加载失败</div>;
+  if (!objectUrl) return <div className={`image-skeleton ${className || ''}`} aria-label="图片加载中" />;
+  return <img alt={alt} className={className} src={objectUrl} />;
+}
+
 function HistoryPage({
   jobs,
   loadJobs,
@@ -1184,7 +1713,11 @@ function HistoryPage({
   requireLogin: () => boolean;
 }) {
   const [typeFilter, setTypeFilter] = useState('');
-  const filteredJobs = jobs.filter((job) => !typeFilter || job.type === typeFilter);
+  const jobFeatureKey = (job: JobModel) => {
+    const featureKey = job.metadata?.feature_key;
+    return typeof featureKey === 'string' && featureKey ? featureKey : job.type;
+  };
+  const filteredJobs = jobs.filter((job) => !typeFilter || jobFeatureKey(job) === typeFilter);
 
   useEffect(() => {
     if (requireLogin()) loadJobs();
@@ -1217,26 +1750,30 @@ function HistoryPage({
             <button className={typeFilter === 'edit_image' ? 'active' : ''} onClick={() => setTypeFilter('edit_image')} type="button">
               局部编辑
             </button>
+            <button className={typeFilter === 'old_photo_restore' ? 'active' : ''} onClick={() => setTypeFilter('old_photo_restore')} type="button">
+              老照片修复
+            </button>
           </div>
           <div className="history-grid">
             {filteredJobs.length === 0 && <div className="empty-state">暂无历史记录，先去生成一张图片吧。</div>}
             {filteredJobs.map((job) => {
-              const output = job.output_assets.find((asset) => asset.public_url) || job.output_assets[0];
+              const output = job.output_assets.find((asset) => asset.asset_id) || job.output_assets[0];
+              const canDownload = Boolean(output?.asset_id);
               return (
                 <article className="history-card" key={job.id}>
-                  {output?.public_url ? (
-                    <InstantImage alt="生成结果" src={output.public_url} />
+                  {output?.asset_id ? (
+                    <AssetImage alt="生成结果" asset={output} />
                   ) : (
-                    <div className="history-image-empty">暂无输出</div>
+                    <div className={`history-image-empty status-${job.status}`}>{historyOutputPlaceholder(job.status)}</div>
                   )}
                   <div>
                     <h3>{job.prompt || '未命名任务'}</h3>
                     <p>
-                      {jobTypeLabel(job.type)} · {jobStatusLabel(job.status)} · {formatDateTime(job.created_at)}
+                      {displayJobType(job)} · {jobStatusLabel(job.status)} · {formatDateTime(job.created_at)}
                     </p>
                     {job.error_message && <p className="error-text">{job.error_message}</p>}
                     <div className="card-actions">
-                      <button onClick={() => onDownload(output)} type="button">
+                      <button disabled={!canDownload} onClick={() => onDownload(output)} type="button">
                         下载
                       </button>
                       <button onClick={() => onReuse(job.prompt)} type="button">
@@ -1350,9 +1887,9 @@ function BillingPage({
 
           <div className="pricing-grid">
             {productCards.length === 0 && <div className="empty-state">暂无可购买套餐，请在后台配置 Zpay 商品。</div>}
-            {productCards.map((product, index) => (
+            {productCards.map((product) => (
               <PriceCard
-                featured={index === 1}
+                featured
                 key={product.product_id}
                 onBuy={() => buyProduct(product.product_id)}
                 paying={payingProductId === product.product_id}
@@ -1372,7 +1909,7 @@ function BillingPage({
           {transactions.length === 0 && <p className="muted">暂无积分流水。</p>}
           {transactions.map((tx) => (
             <div className="order-row" key={tx.id}>
-              <span>{tx.description || tx.type}</span>
+              <span>{tx.description || featureNameLabel(tx.feature_key) || tx.type}</span>
               <b>{tx.delta > 0 ? `+${tx.delta}` : tx.delta}</b>
             </div>
           ))}
@@ -1419,6 +1956,11 @@ function ProfilePage({
   onLogin: () => void;
   onLogout: () => void;
 }) {
+  const jobFeatureKey = (job: JobModel) => {
+    const featureKey = job.metadata?.feature_key;
+    return typeof featureKey === 'string' && featureKey ? featureKey : job.type;
+  };
+
   if (!authReady) return <div className="loading-page">正在加载账号信息...</div>;
   if (!user) {
     return (
@@ -1460,12 +2002,16 @@ function ProfilePage({
               <span>文生图</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => job.type === 'image_to_image').length}</strong>
+              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'image_to_image').length}</strong>
               <span>图生图</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => job.type === 'edit_image').length}</strong>
+              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'inpaint' || job.type === 'edit_image').length}</strong>
               <span>局部编辑</span>
+            </article>
+            <article>
+              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'old_photo_restore').length}</strong>
+              <span>老照片修复</span>
             </article>
             <article>
               <strong>{formatCredits(user.credit_balance)}</strong>
@@ -1514,10 +2060,46 @@ function ProfilePage({
   );
 }
 
-function SettingsPage({ onLogout }: { onLogout: () => void }) {
+function SettingsPage({
+  user,
+  requireLogin,
+  refreshMe,
+  loadBilling,
+  showToast,
+}: {
+  user: UserProfile | null;
+  requireLogin: () => boolean;
+  refreshMe: () => void;
+  loadBilling: () => void;
+  showToast: (message: string) => void;
+}) {
+  const [redeemCode, setRedeemCode] = useState('');
+  const [redeeming, setRedeeming] = useState(false);
+
+  const submitRedeemCode = async () => {
+    const code = redeemCode.trim();
+    if (!code) {
+      showToast('请输入兑换码');
+      return;
+    }
+    if (!requireLogin()) return;
+    setRedeeming(true);
+    try {
+      const result = await api.redeemCode(code);
+      setRedeemCode('');
+      showToast(result.message || `兑换成功，已增加 ${result.creditAmount} 积分`);
+      refreshMe();
+      loadBilling();
+    } catch (error) {
+      showToast(errorMessage(error));
+    } finally {
+      setRedeeming(false);
+    }
+  };
+
   return (
     <section className="page active">
-      <div className="content-layout">
+      <div className="content-layout settings-layout">
         <div className="content-main">
           <div className="section-heading">
             <div>
@@ -1525,6 +2107,41 @@ function SettingsPage({ onLogout }: { onLogout: () => void }) {
               <p>配置网页端默认参数和提醒偏好。</p>
             </div>
           </div>
+          <section className="panel account-panel">
+            <div className="redeem-panel-heading">
+              <div>
+                <h2>使用兑换码</h2>
+                <p className="muted">输入兑换码后，积分会立即加入当前账号。</p>
+              </div>
+              <strong>{formatCredits(user?.credit_balance)} 积分</strong>
+            </div>
+            <div className="redeem-row">
+              <label>
+                兑换码
+                <input
+                  autoComplete="off"
+                  onChange={(event) => setRedeemCode(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void submitRedeemCode();
+                    }
+                  }}
+                  placeholder="请输入兑换码，例如 ABCD-EFGH-JKLM"
+                  value={redeemCode}
+                />
+              </label>
+              <button
+                className="primary redeem-button"
+                disabled={redeeming || !redeemCode.trim()}
+                onClick={() => void submitRedeemCode()}
+                type="button"
+              >
+                {redeeming ? <Loader2 className="spin" size={16} /> : <Gift size={16} />}
+                {redeeming ? '兑换中' : '立即兑换'}
+              </button>
+            </div>
+          </section>
           <section className="panel account-panel">
             <h2>生成默认值</h2>
             <div className="settings-grid">
@@ -1571,20 +2188,9 @@ function SettingsPage({ onLogout }: { onLogout: () => void }) {
                 <span>支付完成提醒</span>
                 <b className="toggle on" />
               </div>
-              <div>
-                <span>积分不足提醒</span>
-                <b className="toggle" />
-              </div>
             </div>
           </section>
         </div>
-        <aside className="side-panel">
-          <h2>安全说明</h2>
-          <p className="muted">模型密钥、支付密钥和服务商配置只在管理后台维护，不会存储在用户前端。</p>
-          <button className="danger" onClick={onLogout} type="button">
-            退出登录
-          </button>
-        </aside>
       </div>
     </section>
   );
@@ -1659,7 +2265,7 @@ function AuthModal({
         <button className="modal-close" onClick={onClose} type="button">
           ×
         </button>
-        <h2>登录星绘 AI</h2>
+        <h2>登录随心image</h2>
         <p>使用邮箱登录后即可生成图片、查看历史和购买积分。</p>
         <div className="auth-tabs">
           <button className={mode === 'password' ? 'active' : ''} onClick={() => setMode('password')} type="button">
