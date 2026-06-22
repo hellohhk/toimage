@@ -47,6 +47,7 @@ async def app_exception_handler(
                 "code": exc.code,
                 "message": exc.message,
                 "request_id": req_id,
+                **exc.extra,
             },
         },
         headers=headers,

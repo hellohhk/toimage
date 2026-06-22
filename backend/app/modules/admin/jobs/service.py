@@ -31,6 +31,7 @@ from app.modules.users.models import User
 
 ADMIN_JOB_INVALID_STATUS = "ADMIN_JOB_INVALID_STATUS"
 ADMIN_JOB_RETRY_FAILED = "ADMIN_JOB_RETRY_FAILED"
+JOB_DISPATCH_FAILED = "JOB_DISPATCH_FAILED"
 
 INPUT_IMAGE_ROLES = {"input", "input_image"}
 INPUT_MASK_ROLES = {"mask", "input_mask"}
@@ -86,6 +87,7 @@ class AdminJobService:
                 "Only failed jobs can be retried",
                 status.HTTP_400_BAD_REQUEST,
             )
+        original_payload = self._job_payload(original).model_dump()
 
         retry_metadata = dict(original.extra_metadata or {})
         retry_metadata.update({
@@ -137,10 +139,26 @@ class AdminJobService:
             "Retry job created from failed job",
             {"original_job_id": str(original.id), "admin_user_id": str(admin.id)},
         )
-
-        task_id = self._dispatch_retry_task(new_job, original.job_assets)
         new_job.status = "queued"
         new_job.queued_at = datetime.now(timezone.utc)
+        await self._log_event(
+            new_job.id,
+            "job_queued_for_dispatch",
+            "Retry job committed before Celery dispatch",
+            {"original_job_id": str(original.id), "admin_user_id": str(admin.id)},
+        )
+        await self.session.commit()
+
+        try:
+            task_id = self._dispatch_retry_task(new_job, original.job_assets)
+        except Exception as exc:
+            await self._mark_retry_dispatch_failed(new_job.id, exc)
+            raise AppException(
+                JOB_DISPATCH_FAILED,
+                "任务派发失败，请稍后重试",
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
         await self._log_event(
             new_job.id,
             "job_dispatched",
@@ -153,13 +171,13 @@ class AdminJobService:
             action="job.retry",
             target_type="job",
             target_id=original.id,
-            before_data={"job": self._job_payload(original).model_dump()},
+            before_data={"job": original_payload},
             after_data={"new_job_id": str(new_job.id)},
             metadata={"celery_task_id": task_id},
             request=request,
         )
 
-        await self.session.flush()
+        await self.session.commit()
         await self.session.refresh(new_job)
         return AdminJobActionResponse(job=self._job_payload(original), new_job=self._job_payload(new_job))
 
@@ -275,6 +293,24 @@ class AdminJobService:
             "subscription_quota_restored": result.subscription_quota_used,
             "credits_refunded": result.credits_used,
         }
+
+    async def _mark_retry_dispatch_failed(self, job_id: uuid.UUID, exc: Exception) -> None:
+        job = await self._get_job_or_404(job_id, for_update=True)
+        if job.status in {"succeeded", "failed", "canceled", "refunded"}:
+            await self.session.rollback()
+            return
+
+        job.status = "failed"
+        job.finished_at = datetime.now(timezone.utc)
+        job.error_code = JOB_DISPATCH_FAILED
+        job.error_message = "任务派发失败，请稍后重试"
+        await self._log_event(
+            job.id,
+            "job_dispatch_failed",
+            str(exc),
+            {"error_type": type(exc).__name__},
+        )
+        await self.session.commit()
 
     async def _get_job_or_404(self, job_id: uuid.UUID, *, for_update: bool = False) -> Job:
         stmt = (

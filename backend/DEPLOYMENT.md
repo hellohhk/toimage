@@ -113,6 +113,8 @@ docker compose build --no-cache api worker
 | `APP_ENV` | `production` | `development` or `production` |
 | `LOG_LEVEL` | `INFO` | Logging level |
 | `API_PORT` | `8000` | Host port for the API |
+| `SECRET_KEY` | - | **Required in production.** Strong application secret |
+| `API_PUBLIC_BASE_URL` | - | **Required in production.** Public HTTPS API base URL, for example `https://api.example.com` |
 | `POSTGRES_DB` | `image_app` | Database name |
 | `POSTGRES_USER` | `postgres` | Database user |
 | `POSTGRES_PASSWORD` | — | **Required.** Strong password |
@@ -128,6 +130,12 @@ docker compose build --no-cache api worker
 ---
 
 ## Image Variants
+
+Admin login rate limiting uses Redis and these optional environment variables:
+`ADMIN_LOGIN_RATE_LIMIT_WINDOW_SECONDS=900`,
+`ADMIN_LOGIN_RATE_LIMIT_MAX_PER_IP=20`,
+`ADMIN_LOGIN_RATE_LIMIT_MAX_PER_EMAIL_IP=5`,
+`ADMIN_LOGIN_LOCK_SECONDS=900`.
 
 The same image (`image-ai-backend`) is used for all services, differentiated by `command`:
 

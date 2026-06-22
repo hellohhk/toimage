@@ -16,6 +16,7 @@ Covers:
  10. Cross-user isolation (assets, jobs)
 """
 
+import hashlib
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -163,6 +164,19 @@ class TestAssetsUploadUrl:
         )
         assert response.status_code == 422
 
+    def test_upload_url_rejects_non_png_mask(self, client, auth_a):
+        response = client.post(
+            "/v1/assets/upload-url",
+            json={
+                "type": "mask",
+                "mime_type": "image/jpeg",
+                "file_size": 1024,
+                "filename": "mask.jpg",
+            },
+            headers=auth_a,
+        )
+        assert response.status_code == 422
+
 
 # ─── 4. Assets — confirm ───────────────────────────────────────────────────
 
@@ -173,15 +187,21 @@ class TestAssetsConfirm:
         self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
     ):
         asset_id = uuid.uuid4()
+        image_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+        checksum = hashlib.md5(image_bytes).hexdigest()
         public_url = f"https://cdn.example.com/users/{user_a_id}/{asset_id}/original/test.png"
         mock_asset = MagicMock()
         mock_asset.id = asset_id
         mock_asset.storage_key = f"users/{user_a_id}/original/{asset_id}.png"
+        mock_asset.mime_type = "image/png"
+        mock_asset.type = "original"
+        mock_asset.file_size = len(image_bytes)
 
         mock_repo = AsyncMock()
         mock_repo.get_user_asset = AsyncMock(return_value=mock_asset)
         mock_repo.update = AsyncMock(return_value=MagicMock(id=asset_id))
         mock_r2.object_exists.return_value = True
+        mock_r2.download_bytes.return_value = image_bytes
         mock_r2.get_public_url.return_value = public_url
 
         with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
@@ -189,9 +209,9 @@ class TestAssetsConfirm:
                 "/v1/assets/confirm",
                 json={
                     "asset_id": str(asset_id),
-                    "width": 1024,
-                    "height": 1024,
-                    "checksum": "abc123",
+                    "width": 64,
+                    "height": 64,
+                    "checksum": checksum,
                 },
                 headers=auth_a,
             )
@@ -200,6 +220,77 @@ class TestAssetsConfirm:
         data = response.json()["data"]
         assert data["asset_id"] == str(asset_id)
         assert data["public_url"] == public_url
+        assert data["width"] == 64
+        assert data["height"] == 64
+
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_confirm_rejects_fake_image_and_deletes_object(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        mock_asset = MagicMock()
+        mock_asset.id = asset_id
+        mock_asset.storage_key = f"users/{user_a_id}/original/{asset_id}.png"
+        mock_asset.mime_type = "image/png"
+        mock_asset.type = "original"
+        mock_asset.file_size = len(b"not-an-image")
+
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=mock_asset)
+        mock_r2.object_exists.return_value = True
+        mock_r2.download_bytes.return_value = b"not-an-image"
+        mock_r2.delete_object.return_value = True
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/confirm",
+                json={
+                    "asset_id": str(asset_id),
+                    "width": 64,
+                    "height": 64,
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_IMAGE_CONTENT"
+        mock_r2.delete_object.assert_called_once_with(mock_asset.storage_key)
+
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_confirm_rejects_checksum_mismatch(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        image_bytes = _image_bytes(size=(64, 64), mode="RGBA", image_format="PNG")
+        mock_asset = MagicMock()
+        mock_asset.id = asset_id
+        mock_asset.storage_key = f"users/{user_a_id}/original/{asset_id}.png"
+        mock_asset.mime_type = "image/png"
+        mock_asset.type = "original"
+        mock_asset.file_size = len(image_bytes)
+
+        mock_repo = AsyncMock()
+        mock_repo.get_user_asset = AsyncMock(return_value=mock_asset)
+        mock_r2.object_exists.return_value = True
+        mock_r2.download_bytes.return_value = image_bytes
+        mock_r2.delete_object.return_value = True
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/confirm",
+                json={
+                    "asset_id": str(asset_id),
+                    "width": 64,
+                    "height": 64,
+                    "checksum": "0" * 32,
+                },
+                headers=auth_a,
+            )
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "IMAGE_METADATA_MISMATCH"
 
     @patch("app.modules.assets.service.AssetRepository")
     def test_confirm_asset_not_found_returns_404(
@@ -226,6 +317,55 @@ class TestAssetsConfirm:
 
 
 # ─── 10. Cross-user isolation ────────────────────────────────────────────────
+
+class TestAssetsDirectUpload:
+    def test_direct_upload_rejects_fake_image(self, client, auth_a):
+        response = client.post(
+            "/v1/assets/upload",
+            data={"type": "original", "width": "64", "height": "64"},
+            files={"file": ("fake.png", b"not-an-image", "image/png")},
+            headers=auth_a,
+        )
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_IMAGE_CONTENT"
+
+    @patch("app.modules.assets.service.AssetRepository")
+    @patch("app.modules.assets.service.r2_storage")
+    def test_direct_upload_stores_parsed_metadata(
+        self, mock_r2, mock_asset_repo_cls, client, auth_a, user_a_id
+    ):
+        asset_id = uuid.uuid4()
+        image_bytes = _image_bytes(size=(32, 48), mode="RGBA", image_format="PNG")
+        public_url = f"https://cdn.example.com/users/{user_a_id}/original/{asset_id}.png"
+
+        mock_asset = MagicMock()
+        mock_asset.id = asset_id
+        mock_repo = AsyncMock()
+        mock_repo.create_asset = AsyncMock(return_value=mock_asset)
+        mock_r2.generate_storage_key.return_value = f"users/{user_a_id}/original/{asset_id}.png"
+        mock_r2.upload_bytes.return_value = public_url
+
+        with patch("app.modules.assets.service.AssetRepository", return_value=mock_repo):
+            response = client.post(
+                "/v1/assets/upload",
+                data={"type": "original", "width": "32", "height": "48"},
+                files={"file": ("upload.png", image_bytes, "image/png")},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 200, response.json()
+        data = response.json()["data"]
+        assert data["asset_id"] == str(asset_id)
+        assert data["width"] == 32
+        assert data["height"] == 48
+        assert data["file_size"] == len(image_bytes)
+        create_kwargs = mock_repo.create_asset.call_args.kwargs
+        assert create_kwargs["width"] == 32
+        assert create_kwargs["height"] == 48
+        assert create_kwargs["file_size"] == len(image_bytes)
+        assert create_kwargs["checksum"] == hashlib.md5(image_bytes).hexdigest()
+
 
 class TestAssetsDownload:
     @patch("app.modules.assets.service.AssetRepository")

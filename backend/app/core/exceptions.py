@@ -9,10 +9,13 @@ class AppException(HTTPException):
         code: str,
         message: str,
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+        extra: dict | None = None,
     ) -> None:
         self.code = code
         self.message = message
-        super().__init__(status_code=status_code, detail={"code": code, "message": message})
+        self.extra = extra or {}
+        detail = {"code": code, "message": message, **self.extra}
+        super().__init__(status_code=status_code, detail=detail)
 
 
 # ─── Error Code Constants ──────────────────────────────────────────────────────
@@ -29,11 +32,15 @@ JOB_NOT_FOUND = "JOB_NOT_FOUND"
 
 # Request validation / business logic
 INVALID_IMAGE_FORMAT = "INVALID_IMAGE_FORMAT"
+INVALID_IMAGE_CONTENT = "INVALID_IMAGE_CONTENT"
+IMAGE_METADATA_MISMATCH = "IMAGE_METADATA_MISMATCH"
 INVALID_MASK_SIZE = "INVALID_MASK_SIZE"
+INVALID_FILE_SIZE = "INVALID_FILE_SIZE"
 INSUFFICIENT_CREDITS = "INSUFFICIENT_CREDITS"
 SUBSCRIPTION_EXPIRED = "SUBSCRIPTION_EXPIRED"
 USER_BANNED = "USER_BANNED"
 FEATURE_DISABLED = "FEATURE_DISABLED"
+ADMIN_LOGIN_RATE_LIMITED = "ADMIN_LOGIN_RATE_LIMITED"
 
 # External service errors
 OPENAI_API_ERROR = "OPENAI_API_ERROR"

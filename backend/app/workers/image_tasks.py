@@ -50,12 +50,22 @@ STALE_PROCESSING_AFTER = timedelta(hours=2)
 STALE_JOB_BATCH_SIZE = 100
 STALE_JOB_ERROR_CODE = "JOB_STALE_TIMEOUT"
 STALE_JOB_ERROR_MESSAGE = "任务长时间未完成，系统已自动失败并退回消耗。"
+JOB_NOT_READY = "JOB_NOT_READY"
+JOB_NOT_READY_MESSAGE = "Job is not visible to the worker yet; retrying"
 
 EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE = (
     "Only edit the masked transparent area. Keep all unmasked areas unchanged, "
     "including composition, lighting, background, colors, camera angle, people, objects, and details. "
     "User instruction: {user_prompt}"
 )
+
+
+class JobNotReadyError(RuntimeError):
+    code = JOB_NOT_READY
+    message = JOB_NOT_READY_MESSAGE
+
+    def __init__(self, job_id: str) -> None:
+        super().__init__(f"{JOB_NOT_READY_MESSAGE}: {job_id}")
 
 # ─── Per-task logger factory ─────────────────────────────────────────────────────
 #
@@ -69,11 +79,17 @@ def _task_logger(job_id: str) -> Any:
 
 
 def _task_error_code(exc: Exception, fallback: str) -> str:
-    return exc.code if isinstance(exc, AppException) else fallback
+    if isinstance(exc, AppException):
+        return exc.code
+    code = getattr(exc, "code", None)
+    return code if isinstance(code, str) and code else fallback
 
 
 def _task_error_message(exc: Exception) -> str:
-    return exc.message if isinstance(exc, AppException) else str(exc)
+    if isinstance(exc, AppException):
+        return exc.message
+    message = getattr(exc, "message", None)
+    return message if isinstance(message, str) and message else str(exc)
 
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -177,6 +193,38 @@ def _reload_job_if_active(session: Session, job_id: str, log: Any) -> Job | None
         log.info("job_became_terminal_before_write", status=job.status if job else None)
         return None
     return job
+
+
+def _retry_job_not_ready(task: Task, job_id: str, log: Any) -> None:
+    retries = int(getattr(task.request, "retries", 0) or 0)
+    countdown = min(2 ** retries, 30)
+    log.warning(
+        "job_not_found_retrying",
+        retries=retries,
+        countdown=countdown,
+        error_code=JOB_NOT_READY,
+    )
+    raise task.retry(
+        exc=JobNotReadyError(job_id),
+        countdown=countdown,
+        max_retries=5,
+    )
+
+
+def _mark_processing_and_commit(
+    session: Session,
+    job: Job,
+    job_id: str,
+    log: Any,
+    *,
+    event_message: str,
+) -> Job | None:
+    _log_event(session, job_id, "worker_started", event_message)
+    _set_status(session, job, "processing")
+    user_id = str(job.user_id)
+    _commit(session)
+    log.info("job_processing", user_id=user_id)
+    return _reload_job_if_active(session, job_id, log)
 
 
 def _refund_sync(
@@ -356,7 +404,7 @@ class ImageTask(Task):
             error_message=str(exc),
         )
         if job_id:
-            _mark_job_failed_sync(
+            _record_worker_retry_sync(
                 job_id,
                 error_code=_task_error_code(exc, "WORKER_TASK_RETRYING"),
                 error_message=_task_error_message(exc),
@@ -365,8 +413,35 @@ class ImageTask(Task):
 
 # ─── Internal helpers (called from tasks) ─────────────────────────────────────
 
+def _record_worker_retry_sync(job_id: str, error_code: str, error_message: str) -> None:
+    """Record retry intent only; terminal failure/refund is handled by on_failure."""
+    log = _task_logger(job_id)
+    session = _get_sync_session()
+    try:
+        job = _load_job(session, job_id)
+        if _is_terminal(job):
+            log.debug(
+                "retry_job_already_terminal",
+                status=job.status if job else None,
+            )
+            return
+        _log_event(
+            session,
+            job_id,
+            "worker_retrying",
+            error_message,
+            {"error_code": error_code},
+        )
+        _commit(session)
+    except Exception:
+        _commit(session, "rollback")
+        raise
+    finally:
+        session.close()
+
+
 def _mark_job_failed_sync(job_id: str, error_code: str, error_message: str) -> None:
-    """Mark job failed and refund — called from on_failure / on_retry hooks."""
+    """Mark job failed and refund when Celery reports terminal task failure."""
     log = _task_logger(job_id)
     session = _get_sync_session()
     try:
@@ -596,16 +671,21 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
     try:
         job = _load_job(session, job_id)
         if job is None:
-            log.error("job_not_found")
-            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+            _retry_job_not_ready(self, job_id, log)
         if _is_terminal(job):
             log.info("job_already_terminal", status=job.status)
             return {"job_id": job_id, "status": job.status}
 
         # 1. Transition to processing
-        _log_event(session, job_id, "worker_started", "text_to_image task started")
-        _set_status(session, job, "processing")
-        log.info("job_processing", user_id=str(job.user_id))
+        job = _mark_processing_and_commit(
+            session,
+            job,
+            job_id,
+            log,
+            event_message="text_to_image task started",
+        )
+        if job is None:
+            return {"job_id": job_id, "status": "terminal_skip"}
 
         r2_storage.validate_config()
 
@@ -687,15 +767,20 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
     try:
         job = _load_job(session, job_id)
         if job is None:
-            log.error("job_not_found")
-            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+            _retry_job_not_ready(self, job_id, log)
         if _is_terminal(job):
             log.info("job_already_terminal", status=job.status)
             return {"job_id": job_id, "status": job.status}
 
-        _log_event(session, job_id, "worker_started", "image_to_image task started")
-        _set_status(session, job, "processing")
-        log.info("job_processing", user_id=str(job.user_id))
+        job = _mark_processing_and_commit(
+            session,
+            job,
+            job_id,
+            log,
+            event_message="image_to_image task started",
+        )
+        if job is None:
+            return {"job_id": job_id, "status": "terminal_skip"}
 
         reference_ids = (
             [reference_asset_ids]
@@ -822,15 +907,20 @@ def edit_image_task(
     try:
         job = _load_job(session, job_id)
         if job is None:
-            log.error("job_not_found")
-            return {"job_id": job_id, "status": "failed", "error": "Job not found"}
+            _retry_job_not_ready(self, job_id, log)
         if _is_terminal(job):
             log.info("job_already_terminal", status=job.status)
             return {"job_id": job_id, "status": job.status}
 
-        _log_event(session, job_id, "worker_started", "edit_image task started")
-        _set_status(session, job, "processing")
-        log.info("job_processing", user_id=str(job.user_id))
+        job = _mark_processing_and_commit(
+            session,
+            job,
+            job_id,
+            log,
+            event_message="edit_image task started",
+        )
+        if job is None:
+            return {"job_id": job_id, "status": "terminal_skip"}
 
         # Download and validate original + mask
         stmt_orig = select(Asset).where(Asset.id == original_asset_id, Asset.user_id == job.user_id)

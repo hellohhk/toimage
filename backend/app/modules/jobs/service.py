@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Sequence
 
 from fastapi import status
@@ -111,6 +112,7 @@ class JobService:
         payload: dict,
     ) -> str:
         """Send payload to Celery queue. Returns Celery task_id."""
+        payload = dict(payload)
         # Import here to avoid loading Celery when the module is imported for type hints
         from app.workers.image_tasks import (
             text_to_image_task,
@@ -148,25 +150,93 @@ class JobService:
         payload: dict,
         event_payload: dict | None = None,
     ) -> str:
+        await self._job_repo.update_status(
+            job_id=job.id,
+            user_id=user_id,
+            status="queued",
+        )
+        await self._job_repo.log_event(
+            job.id,
+            "job_queued_for_dispatch",
+            message="Job committed before Celery dispatch",
+            payload={"task_name": task_name, **(event_payload or {})},
+        )
+        await self._session.commit()
+
         try:
             task_id = self._dispatch_task(job, task_name, payload)
         except Exception as exc:
+            await self._mark_dispatch_failed(job, user_id, exc)
             raise AppException(
                 JOB_DISPATCH_FAILED,
-                "任务派发失败，未扣除积分，请稍后重试",
+                "任务派发失败，已自动退回本次消耗，请稍后重试",
                 status.HTTP_503_SERVICE_UNAVAILABLE,
             ) from exc
 
-        await self._job_repo.update_status(
-            job_id=job.id, user_id=user_id, status="queued",
-        )
         await self._job_repo.log_event(
             job.id,
             "job_dispatched",
             message=f"Celery task {task_id} enqueued",
             payload={"celery_task_id": task_id, **(event_payload or {})},
         )
+        await self._session.commit()
         return task_id
+
+    async def _mark_dispatch_failed(
+        self,
+        job: Job,
+        user_id: uuid.UUID,
+        exc: Exception,
+    ) -> None:
+        persisted = await self._job_repo.get_user_job(user_id, job.id, for_update=True)
+        if persisted is None or persisted.status in {"succeeded", "failed", "canceled", "refunded"}:
+            await self._session.rollback()
+            return
+
+        await self._refund_job_if_needed(persisted, reason="Task dispatch failed")
+        await self._job_repo.update_status(
+            job_id=persisted.id,
+            user_id=user_id,
+            status="failed",
+            error_code=JOB_DISPATCH_FAILED,
+            error_message="任务派发失败，已自动退回本次消耗，请稍后重试",
+        )
+        await self._job_repo.log_event(
+            persisted.id,
+            "job_dispatch_failed",
+            message=str(exc),
+            payload={"error_type": type(exc).__name__},
+        )
+        await self._session.commit()
+
+    async def _refund_job_if_needed(self, job: Job, *, reason: str) -> None:
+        metadata = dict(job.extra_metadata or {})
+        if metadata.get("refunded") is True:
+            return
+
+        result = await self._billing.refund_for_failed_job(
+            user_id=job.user_id,
+            job_id=job.id,
+            job_subscription_quota_used=job.subscription_quota_used,
+            job_credits_used=job.credits_used,
+            job_type=job.type,
+            feature_key=self._job_feature_key(job),
+        )
+        metadata.update({
+            "refunded": True,
+            "refunded_at": datetime.now(timezone.utc).isoformat(),
+            "refund_reason": reason,
+        })
+        job.extra_metadata = metadata
+        await self._job_repo.log_event(
+            job.id,
+            "job_refunded",
+            reason,
+            {
+                "subscription_quota_restored": result.subscription_quota_used,
+                "credits_refunded": result.credits_used,
+            },
+        )
 
     async def _ensure_user_not_banned(self, user_id: uuid.UUID) -> None:
         from datetime import datetime, timezone

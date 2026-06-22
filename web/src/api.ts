@@ -13,9 +13,42 @@ import type {
   ZpayOrder,
 } from './types';
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/v1').replace(/\/+$/, '');
+const API_BASE_URL = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL || '/v1');
 const ACCESS_TOKEN_KEY = 'image_agent_web_access_token';
 const REFRESH_TOKEN_KEY = 'image_agent_web_refresh_token';
+
+function resolveApiBaseUrl(rawValue: string): string {
+  const value = rawValue.trim().replace(/\/+$/, '');
+  if (import.meta.env.PROD) {
+    validateProductionApiBaseUrl(value);
+  }
+  return value;
+}
+
+function validateProductionApiBaseUrl(value: string) {
+  if (!value) {
+    throw new Error('VITE_API_BASE_URL is required in production.');
+  }
+  if (value.startsWith('/')) {
+    if (value !== '/v1') {
+      throw new Error('VITE_API_BASE_URL may only use the /v1 relative path in production.');
+    }
+    return;
+  }
+  const url = new URL(value);
+  const hostname = url.hostname.toLowerCase();
+  const isLocal = ['localhost', '127.0.0.1', '0.0.0.0', '::1'].includes(hostname);
+  const isPlaceholder = value.toLowerCase().includes('yourdomain.com') || hostname.endsWith('.example.com');
+  if (
+    url.protocol !== 'https:' ||
+    isLocal ||
+    isPlaceholder ||
+    value.includes('*') ||
+    !url.pathname.replace(/\/+$/, '').endsWith('/v1')
+  ) {
+    throw new Error('VITE_API_BASE_URL must be /v1 or an HTTPS production URL ending in /v1.');
+  }
+}
 
 export class ApiError extends Error {
   code: string;

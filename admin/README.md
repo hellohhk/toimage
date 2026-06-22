@@ -565,3 +565,11 @@ OPENAI_API_KEY=do-not-put-this-in-frontend
 R2_SECRET_ACCESS_KEY=do-not-put-this-in-frontend
 SUPABASE_SERVICE_ROLE_KEY=do-not-put-this-in-frontend
 ```
+
+## Production API base URL validation
+
+`npm run build` validates `VITE_API_BASE_URL` for the Admin frontend.
+
+- Admin production builds require a real HTTPS absolute URL ending in `/v1`, for example `https://api.example.com/v1`.
+- Relative paths such as `/v1` are rejected for Admin production builds.
+- Production builds reject `localhost`, `127.0.0.1`, wildcard values, and placeholder domains such as `yourdomain.com`.

@@ -56,3 +56,11 @@ location / {
   try_files $uri $uri/ /index.html;
 }
 ```
+
+## Production API base URL validation
+
+`npm run build` validates `VITE_API_BASE_URL`.
+
+- Same-origin deployment may use `VITE_API_BASE_URL=/v1`.
+- Cross-origin deployment must use a real HTTPS absolute URL ending in `/v1`, for example `https://api.example.com/v1`.
+- Production builds reject `localhost`, `127.0.0.1`, wildcard values, and placeholder domains such as `yourdomain.com`.

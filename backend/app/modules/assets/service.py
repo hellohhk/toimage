@@ -1,11 +1,11 @@
 """Business logic for asset-related operations."""
 
-import hashlib
 import uuid
 
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
+from app.core.exceptions import AppException
 from app.modules.assets.models import Asset
 from app.modules.assets.schemas import (
     CreateUploadURLRequest,
@@ -15,6 +15,7 @@ from app.modules.assets.schemas import (
     DirectUploadResponse,
     AssetResponse,
 )
+from app.modules.assets.validation import validate_uploaded_image_bytes
 from app.repositories.assets import AssetRepository
 from app.utils.r2_storage import r2_storage
 
@@ -71,22 +72,41 @@ class AssetService:
         if not object_exists:
             return None
 
+        data_bytes = await run_in_threadpool(r2_storage.download_bytes, asset.storage_key)
+        try:
+            image_info = validate_uploaded_image_bytes(
+                data_bytes,
+                declared_mime_type=asset.mime_type,
+                asset_type=asset.type,
+                declared_width=data.width,
+                declared_height=data.height,
+                declared_file_size=asset.file_size,
+                declared_checksum=data.checksum,
+            )
+        except AppException:
+            try:
+                await run_in_threadpool(r2_storage.delete_object, asset.storage_key)
+            except Exception:
+                pass
+            raise
+
         public_url = r2_storage.get_public_url(asset.storage_key)
 
         await self._repo.update(
             data.asset_id,
             public_url=public_url,
-            width=data.width,
-            height=data.height,
-            checksum=data.checksum,
+            width=image_info.width,
+            height=image_info.height,
+            file_size=image_info.size_bytes,
+            checksum=image_info.checksum,
         )
 
         return ConfirmUploadResponse(
             asset_id=data.asset_id,
             public_url=public_url,
-            width=data.width,
-            height=data.height,
-            file_size=asset.file_size,
+            width=image_info.width,
+            height=image_info.height,
+            file_size=image_info.size_bytes,
         )
 
     async def direct_upload(
@@ -101,6 +121,13 @@ class AssetService:
         height: int,
     ) -> DirectUploadResponse:
         """Upload an asset through the backend as a web fallback."""
+        image_info = validate_uploaded_image_bytes(
+            data,
+            declared_mime_type=mime_type,
+            asset_type=asset_type,
+            declared_width=width,
+            declared_height=height,
+        )
         asset_id = uuid.uuid4()
         storage_key = r2_storage.generate_storage_key(
             str(user_id), str(asset_id), filename, asset_type
@@ -109,27 +136,26 @@ class AssetService:
             r2_storage.upload_bytes,
             data,
             storage_key,
-            mime_type,
+            image_info.mime_type,
         )
-        checksum = hashlib.md5(data).hexdigest()
         asset = await self._repo.create_asset(
             user_id=user_id,
             type=asset_type,
             storage_bucket=settings.r2_bucket,
             storage_key=storage_key,
-            mime_type=mime_type,
+            mime_type=image_info.mime_type,
             public_url=public_url,
-            width=width,
-            height=height,
-            file_size=len(data),
-            checksum=checksum,
+            width=image_info.width,
+            height=image_info.height,
+            file_size=image_info.size_bytes,
+            checksum=image_info.checksum,
         )
         return DirectUploadResponse(
             asset_id=asset.id,
             public_url=public_url,
-            width=width,
-            height=height,
-            file_size=len(data),
+            width=image_info.width,
+            height=image_info.height,
+            file_size=image_info.size_bytes,
         )
 
     async def get_asset(self, user_id: uuid.UUID, asset_id: uuid.UUID) -> Asset | None:

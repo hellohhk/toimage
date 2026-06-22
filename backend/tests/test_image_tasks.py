@@ -7,6 +7,7 @@ Run with: pytest tests/test_image_tasks.py -v
 import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -156,6 +157,30 @@ class TestSetStatus:
 
         assert job.openai_request_id == "req-123"
         assert job.openai_usage == {"prompt_tokens": 42}
+
+    def test_mark_processing_commits_before_reloading(self):
+        from app.workers.image_tasks import _mark_processing_and_commit
+
+        session = MagicMock()
+        job = MagicMock()
+        job.status = "queued"
+        job.id = uuid.uuid4()
+        job.user_id = uuid.uuid4()
+        session.execute.return_value.scalar_one_or_none.return_value = job
+        log = MagicMock()
+
+        result = _mark_processing_and_commit(
+            session,
+            job,
+            str(job.id),
+            log,
+            event_message="task started",
+        )
+
+        assert result is job
+        assert job.status == "processing"
+        session.commit.assert_called_once()
+        session.expire_all.assert_called_once()
 
 
 # ─── _refund_sync ─────────────────────────────────────────────────────────────
@@ -357,6 +382,35 @@ class TestImageTaskConfig:
         assert _task_error_code(exc, "WORKER_TASK_RETRYING") == R2_CONFIG_INVALID
         assert _task_error_message(exc) == "R2 storage config is missing or still using placeholder values: R2_ACCOUNT_ID"
 
+    def test_job_not_ready_error_details_are_preserved(self):
+        from app.workers.image_tasks import (
+            JOB_NOT_READY,
+            JOB_NOT_READY_MESSAGE,
+            JobNotReadyError,
+            _task_error_code,
+            _task_error_message,
+        )
+
+        exc = JobNotReadyError("job-123")
+
+        assert _task_error_code(exc, "WORKER_TASK_RETRYING") == JOB_NOT_READY
+        assert _task_error_message(exc) == JOB_NOT_READY_MESSAGE
+
+    def test_on_retry_records_retry_without_marking_failed(self):
+        from app.workers.image_tasks import ImageTask
+
+        task = ImageTask()
+        task.request_stack = MagicMock()
+        task.request_stack.top = SimpleNamespace(retries=1)
+        with (
+            patch("app.workers.image_tasks._record_worker_retry_sync") as mock_record,
+            patch("app.workers.image_tasks._mark_job_failed_sync") as mock_failed,
+        ):
+            task.on_retry(Exception("temporary"), "task-123", ("job-123",), {}, None)
+
+        mock_record.assert_called_once()
+        mock_failed.assert_not_called()
+
 
 class TestStaleJobReconciliation:
     @patch("app.workers.image_tasks._get_sync_session")
@@ -444,20 +498,22 @@ class TestTextToImageTask:
         assert result["status"] == "succeeded"
         mock_client_cls.return_value.generate_text_to_image.assert_not_called()
 
+    @patch("app.workers.image_tasks._retry_job_not_ready", side_effect=RuntimeError("retry scheduled"))
     @patch("app.workers.image_tasks._upload_result_images")
     @patch("app.workers.image_tasks.OpenAIImageClient")
     @patch("app.workers.image_tasks._get_sync_session")
-    def test_job_not_found_returns_failed(self, mock_session_fn, mock_client_cls, mock_upload):
+    def test_job_not_found_retries(self, mock_session_fn, mock_client_cls, mock_upload, mock_retry):
         from app.workers.image_tasks import text_to_image_task
 
         mock_session = MagicMock()
         mock_session.execute.return_value.scalar_one_or_none.return_value = None
         mock_session_fn.return_value = mock_session
 
-        result = text_to_image_task("nonexistent-job-id")
+        with pytest.raises(RuntimeError, match="retry scheduled"):
+            text_to_image_task("nonexistent-job-id")
 
-        assert result["status"] == "failed"
-        assert "not found" in result["error"]
+        mock_retry.assert_called_once()
+        mock_client_cls.assert_not_called()
 
     @patch("app.workers.image_tasks._upload_result_images")
     @patch("app.workers.image_tasks.OpenAIImageClient")
@@ -527,7 +583,7 @@ class TestTextToImageTask:
         terminal_job.user_id = active_job.user_id
 
         mock_session = MagicMock()
-        mock_session.execute.return_value.scalar_one_or_none.side_effect = [active_job, terminal_job]
+        mock_session.execute.return_value.scalar_one_or_none.side_effect = [active_job, active_job, terminal_job]
         mock_session_fn.return_value = mock_session
 
         fake_result = ImageResult(
@@ -710,6 +766,7 @@ class TestEditImageTask:
         mock_session = MagicMock()
         mock_session.execute.side_effect = [
             self._scalar_result(job),
+            self._scalar_result(job),
             self._scalar_result(original),
             self._scalar_result(mask),
             self._scalar_result(job),
@@ -777,6 +834,7 @@ class TestEditImageTask:
 
         mock_session = MagicMock()
         mock_session.execute.side_effect = [
+            self._scalar_result(job),
             self._scalar_result(job),
             self._scalar_result(original),
             self._scalar_result(mask),
@@ -854,6 +912,7 @@ class TestOldPhotoRestoreTask:
         session = MagicMock()
         session.execute.side_effect = [
             self._scalar_result(job),
+            self._scalar_result(job),
             self._scalars_result([source_asset]),
             self._scalar_result(job),
         ]
@@ -890,4 +949,4 @@ class TestOldPhotoRestoreTask:
         assert call_kwargs["reference_strength"] == 1.0
         assert call_kwargs["image_size"] == "1024x1024"
         mock_upload.assert_called_once()
-        session.commit.assert_called_once()
+        assert session.commit.call_count >= 2

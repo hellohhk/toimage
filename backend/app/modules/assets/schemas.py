@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 DEFAULT_MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
@@ -32,6 +32,12 @@ class CreateUploadURLRequest(BaseModel):
         if v not in allowed:
             raise ValueError(f"Unsupported asset type '{v}'. Allowed: {', '.join(sorted(allowed))}")
         return v
+
+    @model_validator(mode="after")
+    def validate_type_mime_pair(self) -> "CreateUploadURLRequest":
+        if self.type == "mask" and self.mime_type != "image/png":
+            raise ValueError("Mask assets must be PNG images")
+        return self
 
 
 class CreateUploadURLResponse(BaseModel):

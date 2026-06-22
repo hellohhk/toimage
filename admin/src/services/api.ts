@@ -2,8 +2,32 @@ import { message } from 'antd';
 import axios, { AxiosHeaders, type AxiosError, type AxiosRequestConfig } from 'axios';
 import { getStoredAdminToken, useAuthStore } from '../store/authStore';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/v1';
+const API_BASE_URL = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/v1');
 const API_ERROR_HANDLED_KEY = '__adminApiErrorHandled';
+
+function resolveApiBaseUrl(rawValue: string) {
+  const value = rawValue.trim().replace(/\/+$/, '');
+  if (import.meta.env.PROD) {
+    validateProductionApiBaseUrl(value);
+  }
+  return value;
+}
+
+function validateProductionApiBaseUrl(value: string) {
+  if (!value) {
+    throw new Error('VITE_API_BASE_URL is required in production.');
+  }
+  const url = new URL(value);
+  const hostname = url.hostname.toLowerCase();
+  const isLocal = ['localhost', '127.0.0.1', '0.0.0.0', '::1'].includes(hostname);
+  const isPlaceholder = value.toLowerCase().includes('yourdomain.com') || hostname.endsWith('.example.com');
+  if (url.protocol !== 'https:' || isLocal || isPlaceholder || value.includes('*')) {
+    throw new Error('Admin VITE_API_BASE_URL must be an HTTPS production URL.');
+  }
+  if (!url.pathname.replace(/\/+$/, '').endsWith('/v1')) {
+    throw new Error('Admin VITE_API_BASE_URL must include the /v1 API prefix.');
+  }
+}
 
 type HandledApiError = AxiosError<ApiErrorPayload> & {
   [API_ERROR_HANDLED_KEY]?: boolean;

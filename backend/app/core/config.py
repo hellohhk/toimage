@@ -1,7 +1,48 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PLACEHOLDER_MARKERS = (
+    "change-me-in-production",
+    "change-me-to",
+    "changeme",
+    "yourdomain.com",
+    "your-domain",
+    "your-frontend-domain",
+    "your-cloudflare-account-id",
+    "your-r2-access-key-id",
+    "your-r2-secret-access-key",
+    "test-r2-account-id",
+    "test-r2-access-key-id",
+    "test-r2-secret-access-key",
+    "cdn.example.com",
+    "api.yourdomain.com",
+)
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+
+
+def _is_placeholder(value: str) -> bool:
+    normalized = value.strip().lower()
+    return any(marker in normalized for marker in PLACEHOLDER_MARKERS)
+
+
+def _hostname(value: str) -> str:
+    return (urlparse(value).hostname or "").lower()
+
+
+def _is_local_url(value: str) -> bool:
+    return _hostname(value) in LOCAL_HOSTS
+
+
+def _is_http_url(value: str) -> bool:
+    return urlparse(value).scheme.lower() == "http"
+
+
+def _has_wildcard(value: str) -> bool:
+    return "*" in value.strip()
 
 
 class Settings(BaseSettings):
@@ -18,6 +59,7 @@ class Settings(BaseSettings):
     secret_key: str = "change-me-in-production"
     app_name: str = "Image AI App"
     app_version: str = "1.0.0"
+    api_public_base_url: str = ""
 
     # Logging
     log_level: str = "INFO"          # DEBUG | INFO | WARNING | ERROR
@@ -45,6 +87,10 @@ class Settings(BaseSettings):
     # Admin auth
     admin_jwt_secret: str = ""
     admin_jwt_expire_minutes: int = 720
+    admin_login_rate_limit_window_seconds: int = 900
+    admin_login_rate_limit_max_per_ip: int = 20
+    admin_login_rate_limit_max_per_email_ip: int = 5
+    admin_login_lock_seconds: int = 900
 
     # User auth
     user_jwt_secret: str = ""
@@ -115,19 +161,77 @@ class Settings(BaseSettings):
             raise ValueError("CORS_ORIGINS must not include '*' for credentialed requests")
 
         if env in {"production", "prod"}:
+            required_values = {
+                "SECRET_KEY": self.secret_key,
+                "ADMIN_JWT_SECRET": self.admin_jwt_secret,
+                "USER_JWT_SECRET": self.user_jwt_secret,
+                "CONFIG_ENCRYPTION_KEY": self.config_encryption_key,
+                "DATABASE_URL": self.database_url,
+                "REDIS_URL": self.redis_url,
+                "CELERY_BROKER_URL": self.celery_broker_url,
+                "CELERY_RESULT_BACKEND": self.celery_result_backend,
+                "R2_ACCOUNT_ID": self.r2_account_id,
+                "R2_ACCESS_KEY_ID": self.r2_access_key_id,
+                "R2_SECRET_ACCESS_KEY": self.r2_secret_access_key,
+                "R2_BUCKET": self.r2_bucket,
+                "R2_PUBLIC_BASE_URL": self.r2_public_base_url,
+                "CORS_ORIGINS": self.cors_origins,
+                "API_PUBLIC_BASE_URL": self.api_public_base_url,
+            }
             missing = [
                 name
-                for name, value in {
-                    "SECRET_KEY": self.secret_key,
-                    "ADMIN_JWT_SECRET": self.admin_jwt_secret,
-                    "USER_JWT_SECRET": self.user_jwt_secret,
-                    "R2_ACCESS_KEY_ID": self.r2_access_key_id,
-                    "R2_SECRET_ACCESS_KEY": self.r2_secret_access_key,
-                }.items()
-                if not value or value == "change-me-in-production"
+                for name, value in required_values.items()
+                if not value or _is_placeholder(str(value))
             ]
             if missing:
-                raise ValueError(f"Missing required production secrets: {', '.join(missing)}")
+                raise ValueError(f"Missing or placeholder production config: {', '.join(missing)}")
+
+            for name, value in {
+                "DATABASE_URL": self.database_url,
+                "REDIS_URL": self.redis_url,
+                "CELERY_BROKER_URL": self.celery_broker_url,
+                "CELERY_RESULT_BACKEND": self.celery_result_backend,
+            }.items():
+                if _is_local_url(value):
+                    raise ValueError(f"{name} must not point to localhost in production")
+
+            for name, value in {
+                "API_PUBLIC_BASE_URL": self.api_public_base_url,
+                "R2_PUBLIC_BASE_URL": self.r2_public_base_url,
+            }.items():
+                parsed = urlparse(value)
+                if (
+                    parsed.scheme.lower() != "https"
+                    or _is_local_url(value)
+                    or _is_placeholder(value)
+                    or _has_wildcard(value)
+                ):
+                    raise ValueError(f"{name} must be an HTTPS production URL")
+
+            cors_origins = self.cors_origins_list
+            if not cors_origins:
+                raise ValueError("CORS_ORIGINS must not be empty in production")
+            for origin in cors_origins:
+                parsed = urlparse(origin)
+                if (
+                    parsed.scheme.lower() != "https"
+                    or _is_local_url(origin)
+                    or _is_placeholder(origin)
+                    or _has_wildcard(origin)
+                ):
+                    raise ValueError("CORS_ORIGINS must contain only HTTPS production origins")
+
+            if any(_is_http_url(value) for value in (self.api_public_base_url, self.r2_public_base_url)):
+                raise ValueError("Production public URLs must use HTTPS")
+
+            for value_name in (
+                "admin_login_rate_limit_window_seconds",
+                "admin_login_rate_limit_max_per_ip",
+                "admin_login_rate_limit_max_per_email_ip",
+                "admin_login_lock_seconds",
+            ):
+                if getattr(self, value_name) <= 0:
+                    raise ValueError(f"{value_name.upper()} must be positive")
 
         return self
 
