@@ -474,7 +474,7 @@ function ImageModelConfigPanel() {
           <Input className="config-input-wide" placeholder="gpt-image-2" />
         </Form.Item>
         <Form.Item label="Timeout seconds" name="timeout_seconds" rules={[{ required: true, message: '请输入超时时间' }]}>
-          <InputNumber min={1} max={600} className="config-input-number" />
+          <InputNumber min={1} max={300} className="config-input-number" />
         </Form.Item>
       </Space>
       <Space>

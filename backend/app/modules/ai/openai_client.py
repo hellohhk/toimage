@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import status
+from openai import APIConnectionError as OpenAIAPIConnectionError
+from openai import APITimeoutError as OpenAIAPITimeoutError
 from openai import OpenAI
 from openai._exceptions import APIError as OpenAIAPIError, RateLimitError as OpenAIRateLimitError
 from openai.types.images_response import ImagesResponse
 
 from app.core.config import get_settings
-from app.core.exceptions import AppException, openai_api_error, openai_rate_limited
+from app.core.exceptions import AppException, openai_api_error, openai_rate_limited, openai_timeout
 from app.core.logging import Timer, get_logger
 from app.modules.admin.configs.runtime import load_image_model_runtime_config
 from app.modules.admin.configs.url_utils import normalize_openai_compatible_base_url
@@ -46,6 +48,7 @@ IMAGE_MODEL_DISABLED = "IMAGE_MODEL_DISABLED"
 IMAGE_MODEL_API_KEY_MISSING = "IMAGE_MODEL_API_KEY_MISSING"
 IMAGE_MODEL_BASE_URL_MISSING = "IMAGE_MODEL_BASE_URL_MISSING"
 IMAGE_MODEL_MISSING = "IMAGE_MODEL_MISSING"
+OPENAI_SDK_MAX_RETRIES = 0
 
 
 @dataclass
@@ -111,6 +114,7 @@ class OpenAIImageClient:
         client_kwargs: dict[str, Any] = {
             "api_key": self._api_key,
             "base_url": self._base_url,
+            "max_retries": OPENAI_SDK_MAX_RETRIES,
         }
         if self._timeout_seconds:
             client_kwargs["timeout"] = self._timeout_seconds
@@ -197,6 +201,9 @@ class OpenAIImageClient:
         )
 
     def _handle_api_error(self, exc: Exception) -> Exception:
+        if isinstance(exc, OpenAIAPITimeoutError):
+            raise openai_timeout() from exc
+
         if isinstance(exc, OpenAIRateLimitError):
             retry_after = None
             headers = getattr(exc, "response", None) and getattr(exc.response, "headers", None)
@@ -216,6 +223,9 @@ class OpenAIImageClient:
                     status.HTTP_400_BAD_REQUEST,
                 ) from exc
             raise openai_api_error(message) from exc
+
+        if isinstance(exc, OpenAIAPIConnectionError):
+            raise openai_api_error(str(exc)) from exc
 
         raise AppException(
             "OPENAI_UNEXPECTED_ERROR",
@@ -264,8 +274,8 @@ class OpenAIImageClient:
             n=result_count,
             elapsed_ms=0.0,
         )
-        with Timer() as t:
-            try:
+        try:
+            with Timer() as t:
                 final_prompt = prompt
                 if negative_prompt:
                     final_prompt = f"{prompt}\n\nAvoid: {negative_prompt}"
@@ -276,15 +286,15 @@ class OpenAIImageClient:
                     kwargs["style"] = style_preset
 
                 response = self._client.images.generate(**kwargs)
-                return self._parse_response(response, t.ms)
-            except Exception as exc:
-                logger.warning(
-                    "openai_call_failed",
-                    method="generate_text_to_image",
-                    model=self._model,
-                    elapsed_ms=round(t.ms, 1),
-                )
-                raise self._handle_api_error(exc) from exc
+            return self._parse_response(response, t.ms)
+        except Exception as exc:
+            logger.warning(
+                "openai_call_failed",
+                method="generate_text_to_image",
+                model=self._model,
+                elapsed_ms=round(t.ms, 1) if "t" in locals() else 0.0,
+            )
+            raise self._handle_api_error(exc) from exc
 
     def generate_image_to_image(
         self,
@@ -304,8 +314,8 @@ class OpenAIImageClient:
             n=result_count,
             elapsed_ms=0.0,
         )
-        with Timer() as t:
-            try:
+        try:
+            with Timer() as t:
                 image_paths = list(input_image_paths or [])
                 if input_image_path is not None:
                     image_paths.insert(0, input_image_path)
@@ -324,15 +334,15 @@ class OpenAIImageClient:
                     ]
                     kwargs["image"] = image_files[0] if len(image_files) == 1 else image_files
                     response = self._client.images.edit(**kwargs)
-                return self._parse_response(response, t.ms)
-            except Exception as exc:
-                logger.warning(
-                    "openai_call_failed",
-                    method="generate_image_to_image",
-                    model=self._model,
-                    elapsed_ms=round(t.ms, 1),
-                )
-                raise self._handle_api_error(exc) from exc
+            return self._parse_response(response, t.ms)
+        except Exception as exc:
+            logger.warning(
+                "openai_call_failed",
+                method="generate_image_to_image",
+                model=self._model,
+                elapsed_ms=round(t.ms, 1) if "t" in locals() else 0.0,
+            )
+            raise self._handle_api_error(exc) from exc
 
     def edit_image_with_mask(
         self,
@@ -351,8 +361,8 @@ class OpenAIImageClient:
             n=result_count,
             elapsed_ms=0.0,
         )
-        with Timer() as t:
-            try:
+        try:
+            with Timer() as t:
                 kwargs = self._build_edit_kwargs(
                     prompt, image_size, quality, output_format, result_count,
                 )
@@ -364,15 +374,15 @@ class OpenAIImageClient:
                     kwargs["image"] = image_file
                     kwargs["mask"] = mask_file
                     response = self._client.images.edit(**kwargs)
-                return self._parse_response(response, t.ms)
-            except Exception as exc:
-                logger.warning(
-                    "openai_call_failed",
-                    method="edit_image_with_mask",
-                    model=self._model,
-                    elapsed_ms=round(t.ms, 1),
-                )
-                raise self._handle_api_error(exc) from exc
+            return self._parse_response(response, t.ms)
+        except Exception as exc:
+            logger.warning(
+                "openai_call_failed",
+                method="edit_image_with_mask",
+                model=self._model,
+                elapsed_ms=round(t.ms, 1) if "t" in locals() else 0.0,
+            )
+            raise self._handle_api_error(exc) from exc
 
 
 # ─── Module-level convenience singleton ─────────────────────────────────────────

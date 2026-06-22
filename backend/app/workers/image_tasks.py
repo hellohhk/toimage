@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+from billiard.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
 from celery import Task
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
@@ -52,6 +53,8 @@ STALE_JOB_ERROR_CODE = "JOB_STALE_TIMEOUT"
 STALE_JOB_ERROR_MESSAGE = "任务长时间未完成，系统已自动失败并退回消耗。"
 JOB_NOT_READY = "JOB_NOT_READY"
 JOB_NOT_READY_MESSAGE = "Job is not visible to the worker yet; retrying"
+JOB_TASK_TIMEOUT = "JOB_TASK_TIMEOUT"
+JOB_TASK_TIMEOUT_MESSAGE = "Image generation task exceeded the worker time limit"
 
 EDIT_IMAGE_BRUSH_PROMPT_TEMPLATE = (
     "Only edit the masked transparent area. Keep all unmasked areas unchanged, "
@@ -79,6 +82,8 @@ def _task_logger(job_id: str) -> Any:
 
 
 def _task_error_code(exc: Exception, fallback: str) -> str:
+    if isinstance(exc, (SoftTimeLimitExceeded, TimeLimitExceeded)):
+        return JOB_TASK_TIMEOUT
     if isinstance(exc, AppException):
         return exc.code
     code = getattr(exc, "code", None)
@@ -86,6 +91,8 @@ def _task_error_code(exc: Exception, fallback: str) -> str:
 
 
 def _task_error_message(exc: Exception) -> str:
+    if isinstance(exc, (SoftTimeLimitExceeded, TimeLimitExceeded)):
+        return JOB_TASK_TIMEOUT_MESSAGE
     if isinstance(exc, AppException):
         return exc.message
     message = getattr(exc, "message", None)
@@ -147,6 +154,54 @@ def _log_event(
     session.add(event)
     session.flush()
     return event
+
+
+def _model_call_payload(
+    *,
+    method: str,
+    model: str | None,
+    image_size: str | None,
+    quality: str | None,
+    result_count: int | None,
+    elapsed_ms: float | None = None,
+    images_count: int | None = None,
+    request_id: str | None = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "method": method,
+        "model": model,
+        "image_size": image_size,
+        "quality": quality,
+        "result_count": result_count,
+    }
+    if elapsed_ms is not None:
+        payload["elapsed_ms"] = round(elapsed_ms, 1)
+    if images_count is not None:
+        payload["images_count"] = images_count
+    if request_id is not None:
+        payload["request_id"] = request_id
+    if error_code is not None:
+        payload["error_code"] = error_code
+    return payload
+
+
+def _record_model_call_failed(
+    session: Session,
+    job_id: str,
+    exc: Exception,
+    payload: dict[str, Any],
+) -> None:
+    failed_payload = dict(payload)
+    failed_payload["error_code"] = _task_error_code(exc, "MODEL_CALL_FAILED")
+    _log_event(
+        session,
+        job_id,
+        "model_call_failed",
+        _task_error_message(exc),
+        failed_payload,
+    )
+    _commit(session)
 
 
 def _set_status(
@@ -365,10 +420,10 @@ class ImageTask(Task):
       - Structured error logging with job events
     """
 
-    autoretry_for = (Exception,)
-    retry_backoff = True
-    retry_backoff_max = 600
-    max_retries = 3
+    autoretry_for: tuple[type[Exception], ...] = ()
+    retry_backoff = False
+    retry_backoff_max = 0
+    max_retries = 0
     acks_late = True
     reject_on_worker_lost = True
 
@@ -691,20 +746,51 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
 
         # 2. Call OpenAI
         client = OpenAIImageClient()
-        result: ImageResult = client.generate_text_to_image(
-            prompt=kwargs.get("prompt", job.prompt),
-            negative_prompt=kwargs.get("negative_prompt", job.negative_prompt),
-            image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
-            quality=kwargs.get("quality", job.quality or "high"),
-            output_format=kwargs.get("output_format", job.output_format or "png"),
-            result_count=kwargs.get("result_count", job.result_count or 1),
-            style_preset=kwargs.get("style_preset"),
+        image_size = kwargs.get("image_size", job.image_size or "1024x1024")
+        quality = kwargs.get("quality", job.quality or "high")
+        result_count = kwargs.get("result_count", job.result_count or 1)
+        model_payload = _model_call_payload(
+            method="generate_text_to_image",
+            model=getattr(client, "_model", job.model_name),
+            image_size=image_size,
+            quality=quality,
+            result_count=result_count,
         )
+        _log_event(session, job_id, "model_call_started", "Calling image model", model_payload)
+        try:
+            result: ImageResult = client.generate_text_to_image(
+                prompt=kwargs.get("prompt", job.prompt),
+                negative_prompt=kwargs.get("negative_prompt", job.negative_prompt),
+                image_size=image_size,
+                quality=quality,
+                output_format=kwargs.get("output_format", job.output_format or "png"),
+                result_count=result_count,
+                style_preset=kwargs.get("style_preset"),
+            )
+        except Exception as exc:
+            _record_model_call_failed(session, job_id, exc, model_payload)
+            raise
         log.info(
             "openai_completed",
             images_count=len(result.images),
             elapsed_ms=round(result.elapsed_ms, 1),
             openai_request_id=result.request_id,
+        )
+        _log_event(
+            session,
+            job_id,
+            "model_call_succeeded",
+            f"Received {len(result.images)} images",
+            _model_call_payload(
+                method="generate_text_to_image",
+                model=getattr(client, "_model", job.model_name),
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
+                elapsed_ms=result.elapsed_ms,
+                images_count=len(result.images),
+                request_id=result.request_id,
+            ),
         )
         _log_event(session, job_id, "openai_called", f"Received {len(result.images)} images", {
             "request_id": result.request_id,
@@ -823,15 +909,30 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
 
         try:
             client = OpenAIImageClient()
-            result_img: ImageResult = client.generate_image_to_image(
-                prompt=kwargs.get("prompt", job.prompt),
-                input_image_paths=[str(path) for path in ref_paths],
-                image_size=kwargs.get("image_size", job.image_size or "1024x1024"),
-                quality=kwargs.get("quality", job.quality or "high"),
-                output_format=kwargs.get("output_format", job.output_format or "png"),
-                result_count=kwargs.get("result_count", job.result_count or 1),
-                reference_strength=kwargs.get("reference_strength", 0.75),
+            image_size = kwargs.get("image_size", job.image_size or "1024x1024")
+            quality = kwargs.get("quality", job.quality or "high")
+            result_count = kwargs.get("result_count", job.result_count or 1)
+            model_payload = _model_call_payload(
+                method="generate_image_to_image",
+                model=getattr(client, "_model", job.model_name),
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
             )
+            _log_event(session, job_id, "model_call_started", "Calling image model", model_payload)
+            try:
+                result_img: ImageResult = client.generate_image_to_image(
+                    prompt=kwargs.get("prompt", job.prompt),
+                    input_image_paths=[str(path) for path in ref_paths],
+                    image_size=image_size,
+                    quality=quality,
+                    output_format=kwargs.get("output_format", job.output_format or "png"),
+                    result_count=result_count,
+                    reference_strength=kwargs.get("reference_strength", 0.75),
+                )
+            except Exception as exc:
+                _record_model_call_failed(session, job_id, exc, model_payload)
+                raise
         finally:
             for ref_path in ref_paths:
                 if ref_path.exists():
@@ -842,6 +943,22 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
             images_count=len(result_img.images),
             elapsed_ms=round(result_img.elapsed_ms, 1),
             openai_request_id=result_img.request_id,
+        )
+        _log_event(
+            session,
+            job_id,
+            "model_call_succeeded",
+            f"Received {len(result_img.images)} images",
+            _model_call_payload(
+                method="generate_image_to_image",
+                model=getattr(client, "_model", job.model_name),
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
+                elapsed_ms=result_img.elapsed_ms,
+                images_count=len(result_img.images),
+                request_id=result_img.request_id,
+            ),
         )
         _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
         active_job = _reload_job_if_active(session, job_id, log)
@@ -963,15 +1080,30 @@ def edit_image_task(
 
         try:
             client = OpenAIImageClient()
-            result_img: ImageResult = client.edit_image_with_mask(
-                prompt=enhanced_prompt,
-                input_image_path=str(orig_path),
-                mask_image_path=str(mask_path),
-                image_size=kwargs.get("image_size", job.image_size or "auto"),
-                quality=kwargs.get("quality", job.quality or "high"),
-                output_format=kwargs.get("output_format", job.output_format or "png"),
-                result_count=kwargs.get("result_count", job.result_count or 1),
+            image_size = kwargs.get("image_size", job.image_size or "auto")
+            quality = kwargs.get("quality", job.quality or "high")
+            result_count = kwargs.get("result_count", job.result_count or 1)
+            model_payload = _model_call_payload(
+                method="edit_image_with_mask",
+                model=getattr(client, "_model", job.model_name),
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
             )
+            _log_event(session, job_id, "model_call_started", "Calling image model", model_payload)
+            try:
+                result_img: ImageResult = client.edit_image_with_mask(
+                    prompt=enhanced_prompt,
+                    input_image_path=str(orig_path),
+                    mask_image_path=str(mask_path),
+                    image_size=image_size,
+                    quality=quality,
+                    output_format=kwargs.get("output_format", job.output_format or "png"),
+                    result_count=result_count,
+                )
+            except Exception as exc:
+                _record_model_call_failed(session, job_id, exc, model_payload)
+                raise
         finally:
             for p in (orig_path, mask_path):
                 if p.exists():
@@ -982,6 +1114,22 @@ def edit_image_task(
             images_count=len(result_img.images),
             elapsed_ms=round(result_img.elapsed_ms, 1),
             openai_request_id=result_img.request_id,
+        )
+        _log_event(
+            session,
+            job_id,
+            "model_call_succeeded",
+            f"Received {len(result_img.images)} images",
+            _model_call_payload(
+                method="edit_image_with_mask",
+                model=getattr(client, "_model", job.model_name),
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
+                elapsed_ms=result_img.elapsed_ms,
+                images_count=len(result_img.images),
+                request_id=result_img.request_id,
+            ),
         )
         _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
         active_job = _reload_job_if_active(session, job_id, log)

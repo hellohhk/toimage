@@ -321,6 +321,17 @@ class TestAdminConfigService:
 
 
 class TestAdminSecureConfigService:
+    def test_image_model_timeout_above_balanced_limit_is_rejected(self):
+        with pytest.raises(Exception):
+            ImageModelSecureConfigUpdateRequest(
+                enabled=True,
+                provider="openai_compatible",
+                base_url="https://api.openai.com/v1",
+                api_key="sk-new-secret",
+                model="gpt-image-2",
+                timeout_seconds=301,
+            )
+
     async def test_smtp_password_save_requires_encryption_key(self, monkeypatch):
         monkeypatch.delenv("CONFIG_ENCRYPTION_KEY", raising=False)
         from app.core.config import get_settings

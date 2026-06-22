@@ -327,12 +327,18 @@ class TestR2StorageBytes:
 # ─── ImageTask base class ───────────────────────────────────────────────────────
 
 class TestImageTaskConfig:
-    def test_autoretry_configured(self):
+    def test_autoretry_disabled_for_model_tasks(self):
         from app.workers.image_tasks import ImageTask
-        assert ImageTask.autoretry_for == (Exception,)
-        assert ImageTask.max_retries == 3
+        assert ImageTask.autoretry_for == ()
+        assert ImageTask.max_retries == 0
         assert ImageTask.acks_late is True
         assert ImageTask.reject_on_worker_lost is True
+
+    def test_task_time_limits_allow_single_balanced_model_call(self):
+        from app.workers.celery_app import celery_app
+
+        assert celery_app.conf.task_soft_time_limit == 330
+        assert celery_app.conf.task_time_limit == 360
 
     def test_task_has_name(self):
         from app.workers.image_tasks import text_to_image_task
@@ -395,6 +401,21 @@ class TestImageTaskConfig:
 
         assert _task_error_code(exc, "WORKER_TASK_RETRYING") == JOB_NOT_READY
         assert _task_error_message(exc) == JOB_NOT_READY_MESSAGE
+
+    def test_soft_time_limit_maps_to_task_timeout(self):
+        from billiard.exceptions import SoftTimeLimitExceeded
+
+        from app.workers.image_tasks import (
+            JOB_TASK_TIMEOUT,
+            JOB_TASK_TIMEOUT_MESSAGE,
+            _task_error_code,
+            _task_error_message,
+        )
+
+        exc = SoftTimeLimitExceeded()
+
+        assert _task_error_code(exc, "WORKER_TASK_FAILED") == JOB_TASK_TIMEOUT
+        assert _task_error_message(exc) == JOB_TASK_TIMEOUT_MESSAGE
 
     def test_on_retry_records_retry_without_marking_failed(self):
         from app.workers.image_tasks import ImageTask

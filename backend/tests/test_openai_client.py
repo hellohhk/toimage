@@ -6,12 +6,15 @@ Run with: pytest tests/test_openai_client.py -v
 
 import base64
 import io
+import time
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from app.modules.ai.openai_client import (
     IMAGE_MIME_TYPE,
+    OPENAI_SDK_MAX_RETRIES,
     ImageResult,
     OpenAIImageClient,
     get_openai_client,
@@ -131,6 +134,7 @@ class TestClientConstruction:
             OpenAIImageClient(api_key="sk-test")
             MockOpenAI.assert_called_once()
             assert MockOpenAI.call_args.kwargs["api_key"] == "sk-test"
+            assert MockOpenAI.call_args.kwargs["max_retries"] == OPENAI_SDK_MAX_RETRIES == 0
             assert "base_url" in MockOpenAI.call_args.kwargs
 
     def test_runtime_config_from_admin_config_is_used(self, mock_settings):
@@ -264,6 +268,19 @@ class TestTextToImage:
 
         assert len(result.images) == 3
 
+    def test_elapsed_ms_is_recorded_after_call(self, mock_openai_client):
+        client, mock_oc = mock_openai_client
+
+        def slow_response(**_kwargs):
+            time.sleep(0.005)
+            return _mock_images_response(base64.b64encode(b"img").decode())
+
+        mock_oc.images.generate.side_effect = slow_response
+
+        result = client.generate_text_to_image("test")
+
+        assert result.elapsed_ms > 0
+
 
 # ─── generate_image_to_image ────────────────────────────────────────────────────
 
@@ -381,6 +398,19 @@ class TestErrorHandling:
         with pytest.raises(Exception) as exc_info:
             client.generate_text_to_image("test")
         assert exc_info.value.code == "OPENAI_API_ERROR"
+
+    def test_openai_timeout_raises_timeout_code(self, mock_openai_client):
+        client, mock_oc = mock_openai_client
+        from openai import APITimeoutError
+
+        mock_oc.images.generate.side_effect = APITimeoutError(
+            request=httpx.Request("POST", "https://api.example.test/v1/images/generations"),
+        )
+
+        with pytest.raises(Exception) as exc_info:
+            client.generate_text_to_image("test")
+
+        assert exc_info.value.code == "OPENAI_TIMEOUT"
 
     def test_unknown_exception_raises_internal_error(self, mock_openai_client):
         client, mock_oc = mock_openai_client

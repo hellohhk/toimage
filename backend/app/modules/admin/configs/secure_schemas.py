@@ -75,7 +75,7 @@ class ImageModelSecureConfigUpdateRequest(BaseModel):
     base_url: str = Field(default="", max_length=1024)
     api_key: str | None = Field(default=None, max_length=2048)
     model: str = Field(default="gpt-image-2", max_length=120)
-    timeout_seconds: int = Field(default=120, ge=1, le=600)
+    timeout_seconds: int = Field(default=240, ge=1, le=300)
 
 
 class ImageModelSecureConfigResponse(BaseModel):

@@ -56,7 +56,7 @@ def load_image_model_runtime_config() -> ImageModelInternalConfig | None:
             base_url=normalize_openai_compatible_base_url(str(value.get("base_url", ""))),
             api_key=decrypt_config_value(api_key_ciphertext) if api_key_ciphertext else "",
             model=str(value.get("model", "gpt-image-2")),
-            timeout_seconds=int(value.get("timeout_seconds", 120)),
+            timeout_seconds=int(value.get("timeout_seconds", 240)),
         )
 
 

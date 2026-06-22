@@ -108,7 +108,7 @@ services:
       - .:/app
       - pip_cache:/root/.cache/pip
     entrypoint: []
-    command: celery -A app.workers.celery_app worker --loglevel=DEBUG --concurrency=1 --max-tasks-per-child=10 --queues=image_generation,celery
+    command: celery -A app.workers.celery_app worker --loglevel=DEBUG --concurrency=2 --max-tasks-per-child=10 --queues=image_generation,celery
     environment:
       APP_ENV: development
       DEBUG: "true"

@@ -81,6 +81,11 @@ docker compose run --rm seed
 docker compose up -d --scale worker=3
 ```
 
+### Image task timeout policy
+- Admin `image_model.timeout_seconds` should be `240` for balanced image generation.
+- Celery image tasks use a `330s` soft limit and `360s` hard limit.
+- The OpenAI SDK retry layer is disabled; a slow model call fails once and the job refund hook handles the charged credits/quota.
+
 ### Enable Celery Beat (periodic tasks)
 Uncomment the `beat` service in `docker-compose.yml` and set `replicas: 1`.
 

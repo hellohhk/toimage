@@ -45,6 +45,7 @@ ADMIN_LOGIN_RATE_LIMITED = "ADMIN_LOGIN_RATE_LIMITED"
 # External service errors
 OPENAI_API_ERROR = "OPENAI_API_ERROR"
 OPENAI_RATE_LIMITED = "OPENAI_RATE_LIMITED"
+OPENAI_TIMEOUT = "OPENAI_TIMEOUT"
 R2_CONFIG_INVALID = "R2_CONFIG_INVALID"
 
 # Payment
@@ -108,6 +109,10 @@ def subscription_expired() -> AppException:
 
 def openai_api_error(detail: str = "OpenAI API request failed") -> AppException:
     return AppException(OPENAI_API_ERROR, detail, status.HTTP_502_BAD_GATEWAY)
+
+
+def openai_timeout(detail: str = "OpenAI image model request timed out") -> AppException:
+    return AppException(OPENAI_TIMEOUT, detail, status.HTTP_504_GATEWAY_TIMEOUT)
 
 
 def openai_rate_limited(retry_after: int | None = None) -> AppException:

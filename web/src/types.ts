@@ -80,6 +80,7 @@ export interface JobModel {
   credits_cost: number;
   credits_used: number;
   subscription_quota_used: number;
+  error_code?: string | null;
   error_message?: string | null;
   created_at: string;
   updated_at?: string | null;

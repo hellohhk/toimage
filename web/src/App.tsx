@@ -266,7 +266,7 @@ function App() {
             setActiveGenerationJobId(null);
             persistActiveJobId(null);
             if (job.status === 'succeeded') showToast('生成成功');
-            if (job.status === 'failed') showToast(job.error_message || '生成失败');
+            if (job.status === 'failed') showToast(jobFailureMessage(job));
           }
         } catch {
           nextTrackedIds.push(jobId);
@@ -1771,7 +1771,7 @@ function HistoryPage({
                     <p>
                       {displayJobType(job)} · {jobStatusLabel(job.status)} · {formatDateTime(job.created_at)}
                     </p>
-                    {job.error_message && <p className="error-text">{job.error_message}</p>}
+                    {(job.error_message || job.error_code) && <p className="error-text">{jobFailureMessage(job)}</p>}
                     <div className="card-actions">
                       <button disabled={!canDownload} onClick={() => onDownload(output)} type="button">
                         下载
@@ -2314,9 +2314,19 @@ function AuthModal({
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
+  if (error instanceof ApiError) {
+    if (error.code === 'OPENAI_TIMEOUT') return '模型响应超时，本次消耗会自动退回，请稍后再试';
+    if (error.code === 'JOB_TASK_TIMEOUT') return '生成任务超时，本次消耗会自动退回，请稍后再试';
+    return error.message;
+  }
   if (error instanceof Error) return error.message;
   return '操作失败，请稍后再试';
+}
+
+function jobFailureMessage(job: Pick<JobModel, 'error_code' | 'error_message'>): string {
+  if (job.error_code === 'OPENAI_TIMEOUT') return '模型响应超时，本次消耗会自动退回，请稍后再试';
+  if (job.error_code === 'JOB_TASK_TIMEOUT') return '生成任务超时，本次消耗会自动退回，请稍后再试';
+  return job.error_message || '生成失败';
 }
 
 async function createMaskFile(strokes: MaskStroke[], width: number, height: number): Promise<File> {

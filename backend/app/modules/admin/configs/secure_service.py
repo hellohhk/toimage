@@ -55,7 +55,7 @@ IMAGE_MODEL_DEFAULTS = {
     "api_key_configured": False,
     "api_key_masked": "",
     "model": "gpt-image-2",
-    "timeout_seconds": 120,
+    "timeout_seconds": 240,
 }
 
 ZPAY_DEFAULTS = {
@@ -99,7 +99,7 @@ def _default_image_model_internal() -> ImageModelInternalConfig:
         base_url="",
         api_key="",
         model="gpt-image-2",
-        timeout_seconds=120,
+        timeout_seconds=240,
     )
 
 
@@ -247,7 +247,7 @@ class AdminSecureConfigService:
             base_url=normalize_openai_compatible_base_url(str(value.get("base_url", ""))),
             api_key=self._decrypt_or_empty(str(value.get("api_key_ciphertext", ""))),
             model=str(value.get("model", "gpt-image-2")),
-            timeout_seconds=int(value.get("timeout_seconds", 120)),
+            timeout_seconds=int(value.get("timeout_seconds", 240)),
         )
 
     async def get_zpay_internal(self) -> ZpayInternalConfig:
@@ -417,7 +417,7 @@ class AdminSecureConfigService:
             api_key_configured=bool(api_key_ciphertext),
             api_key_masked=self._masked_api_key(api_key_ciphertext),
             model=str(value.get("model", "gpt-image-2")),
-            timeout_seconds=int(value.get("timeout_seconds", 120)),
+            timeout_seconds=int(value.get("timeout_seconds", 240)),
         )
 
     def _zpay_response(self, config: AppConfig | None) -> ZpaySecureConfigResponse:
