@@ -83,6 +83,63 @@ const navItems: Array<{ key: PageKey; label: string; icon: typeof Palette }> = [
 const ACTIVE_JOB_STORAGE_KEY = 'image_agent_web_active_job_id';
 const RUNNING_JOB_STATUSES = new Set<JobStatus>(['pending', 'queued', 'processing']);
 const TERMINAL_JOB_STATUSES = new Set<JobStatus>(['succeeded', 'failed', 'canceled', 'refunded']);
+const EMPTY_PRODUCTS: ProductsResponse = { credit_products: [], subscription_products: [] };
+
+function toArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+function firstArrayFromResponse<T>(value: unknown, keys: string[]): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (!value || typeof value !== 'object') return [];
+
+  const record = value as Record<string, unknown>;
+  for (const key of keys) {
+    if (Array.isArray(record[key])) return record[key] as T[];
+  }
+  if (record.data && typeof record.data === 'object') {
+    return firstArrayFromResponse<T>(record.data, keys);
+  }
+  return [];
+}
+
+function normalizeJob(value: unknown): JobModel | null {
+  if (!value || typeof value !== 'object') return null;
+  const job = value as JobModel;
+  if (!job.id) return null;
+
+  return {
+    ...job,
+    input_assets: toArray<JobAsset>(job.input_assets),
+    output_assets: toArray<JobAsset>(job.output_assets),
+    result_asset_ids: toArray<string>(job.result_asset_ids),
+  };
+}
+
+function requireJob(value: unknown): JobModel {
+  const job = normalizeJob(value);
+  if (!job) {
+    throw new ApiError('INVALID_JOB_RESPONSE', '任务数据格式异常，请稍后重试');
+  }
+  return job;
+}
+
+function normalizeJobs(value: unknown): JobModel[] {
+  return toArray<unknown>(value)
+    .map((item: unknown) => normalizeJob(item))
+    .filter((job: JobModel | null): job is JobModel => Boolean(job));
+}
+
+function normalizeProducts(value: unknown): ProductsResponse {
+  if (!value || typeof value !== 'object') return EMPTY_PRODUCTS;
+  const record = value as Record<string, unknown>;
+  const nestedData = record.data && typeof record.data === 'object' ? (record.data as Record<string, unknown>) : record;
+
+  return {
+    credit_products: toArray<CreditProduct>(nestedData.credit_products),
+    subscription_products: toArray<SubscriptionProduct>(nestedData.subscription_products),
+  };
+}
 
 function isRunningJobStatus(status: JobStatus): boolean {
   return RUNNING_JOB_STATUSES.has(status);
@@ -161,11 +218,12 @@ function App() {
     if (!authStorage.getAccessToken()) return;
     try {
       const data = await api.listJobs({ limit: 24 });
-      setJobs(data.jobs);
-      const runningJobs = data.jobs.filter((job) => isRunningJobStatus(job.status));
-      const processingIds = runningJobs.map((job) => job.id);
+      const responseJobs = normalizeJobs(firstArrayFromResponse<unknown>(data, ['jobs', 'items', 'data']));
+      setJobs(responseJobs);
+      const runningJobs = responseJobs.filter((job: JobModel) => isRunningJobStatus(job.status));
+      const processingIds = runningJobs.map((job: JobModel) => job.id);
       if (processingIds.length > 0) {
-        setTrackedJobIds((previous) => [...new Set([...previous, ...processingIds])]);
+        setTrackedJobIds((previous) => [...new Set([...toArray<string>(previous), ...processingIds])]);
       }
       if (!currentJobRef.current && !activeGenerationJobIdRef.current && runningJobs.length > 0) {
         const latestRunningJob = runningJobs[0];
@@ -181,10 +239,10 @@ function App() {
   const loadBilling = useCallback(async () => {
     try {
       const productData = await api.products();
-      setProducts(productData);
+      setProducts(normalizeProducts(productData));
       if (authStorage.getAccessToken()) {
         const txData = await api.transactions();
-        setTransactions(txData.items || txData.transactions || []);
+        setTransactions(firstArrayFromResponse<CreditTransaction>(txData, ['items', 'transactions', 'data']));
       }
     } catch (error) {
       showToast(errorMessage(error));
@@ -194,9 +252,10 @@ function App() {
   const loadFeatureConfigs = useCallback(async () => {
     try {
       const data = await api.featureCreditConfigs();
+      const configs = firstArrayFromResponse<FeatureCreditConfig>(data, ['items', 'configs', 'data']);
       setFeatureConfigs({
         ...DEFAULT_FEATURE_CONFIGS,
-        ...Object.fromEntries(data.map((item) => [item.featureKey, item])),
+        ...Object.fromEntries(configs.map((item: FeatureCreditConfig) => [item.featureKey, item])),
       });
       setFeatureConfigsError('');
     } catch {
@@ -226,13 +285,13 @@ function App() {
     let stopped = false;
     const restoreActiveJob = async () => {
       try {
-        const job = await api.getJob(jobId);
+        const job = requireJob(await api.getJob(jobId));
         if (stopped) return;
         setCurrentJob(job);
-        setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
+        setJobs((previous) => [job, ...toArray<JobModel>(previous).filter((item: JobModel) => item.id !== job.id)]);
         if (isRunningJobStatus(job.status)) {
           setActiveGenerationJobId(job.id);
-          setTrackedJobIds((previous) => [job.id, ...previous.filter((id) => id !== job.id)]);
+          setTrackedJobIds((previous) => [job.id, ...toArray<string>(previous).filter((id: string) => id !== job.id)]);
           persistActiveJobId(job.id);
         } else {
           setActiveGenerationJobId(null);
@@ -249,17 +308,18 @@ function App() {
   }, [user]);
 
   useEffect(() => {
-    if (trackedJobIds.length === 0 || !authStorage.getAccessToken()) return;
+    const safeTrackedJobIds = toArray<string>(trackedJobIds);
+    if (safeTrackedJobIds.length === 0 || !authStorage.getAccessToken()) return;
     let stopped = false;
 
     const tick = async () => {
       const nextTrackedIds: string[] = [];
-      for (const jobId of trackedJobIds) {
+      for (const jobId of safeTrackedJobIds) {
         try {
-          const job = await api.getJob(jobId);
+          const job = requireJob(await api.getJob(jobId));
           if (stopped) return;
           setCurrentJob((current) => (current?.id === job.id || activeGenerationJobId === job.id ? job : current));
-          setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
+          setJobs((previous) => [job, ...toArray<JobModel>(previous).filter((item: JobModel) => item.id !== job.id)]);
           if (!isTerminalJobStatus(job.status)) {
             nextTrackedIds.push(jobId);
           } else if (job.id === activeGenerationJobId) {
@@ -341,9 +401,15 @@ function App() {
     }
   };
 
-  const latestOutput = currentJob?.output_assets?.find((asset) => asset.asset_id) || currentJob?.output_assets?.[0];
+  const currentOutputAssets = toArray<JobAsset>(currentJob?.output_assets);
+  const latestOutput =
+    currentOutputAssets.find((asset: JobAsset) => asset.asset_id) || currentOutputAssets[0];
   const activePreviewOutput = currentJob?.status === 'succeeded' ? latestOutput : null;
-  const recentImages = jobs.flatMap((job) => job.output_assets).filter((asset) => asset.asset_id).slice(0, 8);
+  const safeJobs = toArray<JobModel>(jobs);
+  const recentImages = safeJobs
+    .flatMap((job: JobModel) => toArray<JobAsset>(job.output_assets))
+    .filter((asset: JobAsset) => Boolean(asset?.asset_id))
+    .slice(0, 8);
 
   return (
     <div className="app-shell">
@@ -443,11 +509,18 @@ function App() {
             latestOutput={activePreviewOutput}
             recentImages={recentImages}
             onCreateJob={(job) => {
-              setCurrentJob(job);
-              setActiveGenerationJobId(job.id);
-              persistActiveJobId(job.id);
-              setTrackedJobIds((previous) => [job.id, ...previous.filter((id) => id !== job.id)]);
-              setJobs((previous) => [job, ...previous.filter((item) => item.id !== job.id)]);
+              const nextJob = requireJob(job);
+              setCurrentJob(nextJob);
+              setActiveGenerationJobId(nextJob.id);
+              persistActiveJobId(nextJob.id);
+              setTrackedJobIds((previous) => [
+                nextJob.id,
+                ...toArray<string>(previous).filter((id: string) => id !== nextJob.id),
+              ]);
+              setJobs((previous) => [
+                nextJob,
+                ...toArray<JobModel>(previous).filter((item: JobModel) => item.id !== nextJob.id),
+              ]);
             }}
             onDownload={handleDownload}
             onGoHistory={() => setActivePage('history')}
@@ -579,8 +652,11 @@ function CreatePage({
   const posterConfig = featureConfigs[FEATURE_KEYS.posterDesign] || getDefaultFeatureConfig(FEATURE_KEYS.posterDesign);
   const oldPhotoConfig = featureConfigs[FEATURE_KEYS.oldPhotoRestore] || getDefaultFeatureConfig(FEATURE_KEYS.oldPhotoRestore);
   const usesReferenceFiles = mode === 'image_to_image';
+  const safeReferenceFiles = toArray<File>(referenceFiles);
+  const safeReferencePreviewUrls = toArray<string>(referencePreviewUrls);
+  const safeRecentImages = toArray<JobAsset>(recentImages);
   const showAssetPanel =
-    mode !== 'old_photo_restore' && (usesReferenceFiles || mode === 'edit_image' || referencePreviewUrls.length > 0);
+    mode !== 'old_photo_restore' && (usesReferenceFiles || mode === 'edit_image' || safeReferencePreviewUrls.length > 0);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -592,7 +668,7 @@ function CreatePage({
   }, []);
 
   useEffect(() => {
-    const urls = referenceFiles.map((file) => URL.createObjectURL(file));
+    const urls = toArray<File>(referenceFiles).map((file: File) => URL.createObjectURL(file));
     setReferencePreviewUrls(urls);
     return () => urls.forEach((url) => URL.revokeObjectURL(url));
   }, [referenceFiles]);
@@ -722,7 +798,7 @@ function CreatePage({
       showToast('请先上传需要修复的老照片');
       return;
     }
-    if (usesReferenceFiles && referenceFiles.length === 0) {
+    if (usesReferenceFiles && safeReferenceFiles.length === 0) {
       showToast('请先上传至少一张参考图');
       return;
     }
@@ -768,7 +844,7 @@ function CreatePage({
         });
       } else if (usesReferenceFiles) {
         const uploadedIds = [];
-        for (const file of referenceFiles) {
+        for (const file of safeReferenceFiles) {
           const dimensions = await getImageDimensions(file);
           const uploaded = await api.uploadAsset({ file, type: 'reference', ...dimensions });
           uploadedIds.push(uploaded.asset_id);
@@ -807,7 +883,8 @@ function CreatePage({
         job = await api.createTextToImageJob(commonPayload);
       }
 
-      onCreateJob(job);
+      const createdJob = requireJob(job);
+      onCreateJob(createdJob);
       showToast('任务已提交，正在生成图片');
     } catch (error) {
       showToast(errorMessage(error));
@@ -883,9 +960,9 @@ function CreatePage({
                 </label>
               )}
             </div>
-            {referencePreviewUrls.length > 0 && (
+            {safeReferencePreviewUrls.length > 0 && (
               <div className="reference-strip">
-                {referencePreviewUrls.map((url, index) => (
+                {safeReferencePreviewUrls.map((url: string, index: number) => (
                   <img alt={`参考图 ${index + 1}`} key={url} src={url} />
                 ))}
                 <button onClick={() => setReferenceFiles([])} type="button">
@@ -1031,9 +1108,9 @@ function CreatePage({
               查看全部
             </button>
           </div>
-          {recentImages.length > 0 ? (
+          {safeRecentImages.length > 0 ? (
             <div className="thumb-grid">
-              {recentImages.map((asset) => (
+              {safeRecentImages.map((asset: JobAsset) => (
                 <button key={asset.asset_id} onClick={() => asset.asset_id && onDownload(asset)} type="button">
                   <AssetImage alt="最近作品" asset={asset} />
                 </button>
@@ -1579,6 +1656,7 @@ function ComboTextField({
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const safeOptions = toArray<string>(options);
 
   return (
     <label className="combo-field">
@@ -1603,7 +1681,7 @@ function ComboTextField({
       </span>
       {open && (
         <div className="combo-options">
-          {options.map((option) => (
+          {safeOptions.map((option: string) => (
             <button
               key={option}
               onClick={(event) => {
@@ -1723,7 +1801,12 @@ function HistoryPage({
     const featureKey = job.metadata?.feature_key;
     return typeof featureKey === 'string' && featureKey ? featureKey : job.type;
   };
-  const filteredJobs = jobs.filter((job) => !typeFilter || jobFeatureKey(job) === typeFilter);
+  const safeJobs = toArray<JobModel>(jobs);
+  const filteredJobs = safeJobs.filter((job: JobModel) => !typeFilter || jobFeatureKey(job) === typeFilter);
+  const succeededJobCount = safeJobs.filter((job: JobModel) => job.status === 'succeeded').length;
+  const runningJobCount = safeJobs.filter((job: JobModel) =>
+    ['pending', 'queued', 'processing'].includes(job.status),
+  ).length;
 
   useEffect(() => {
     if (requireLogin()) loadJobs();
@@ -1763,7 +1846,8 @@ function HistoryPage({
           <div className="history-grid">
             {filteredJobs.length === 0 && <div className="empty-state">暂无历史记录，先去生成一张图片吧。</div>}
             {filteredJobs.map((job) => {
-              const output = job.output_assets.find((asset) => asset.asset_id) || job.output_assets[0];
+              const outputAssets = toArray<JobAsset>(job.output_assets);
+              const output = outputAssets.find((asset: JobAsset) => asset.asset_id) || outputAssets[0];
               const canDownload = Boolean(output?.asset_id);
               return (
                 <article className="history-card" key={job.id}>
@@ -1796,15 +1880,15 @@ function HistoryPage({
           <h2>近期动态</h2>
           <div className="timeline">
             <span />
-            <p>共创建 {jobs.length} 个生成任务</p>
+            <p>共创建 {safeJobs.length} 个生成任务</p>
           </div>
           <div className="timeline">
             <span />
-            <p>{jobs.filter((job) => job.status === 'succeeded').length} 个任务已完成</p>
+            <p>{succeededJobCount} 个任务已完成</p>
           </div>
           <div className="timeline">
             <span />
-            <p>{jobs.filter((job) => ['pending', 'queued', 'processing'].includes(job.status)).length} 个任务处理中</p>
+            <p>{runningJobCount} 个任务处理中</p>
           </div>
         </aside>
       </div>
@@ -1833,6 +1917,8 @@ function BillingPage({
 }) {
   const [payType, setPayType] = useState<'alipay' | 'wxpay'>('alipay');
   const [payingProductId, setPayingProductId] = useState('');
+  const safeProducts = normalizeProducts(products);
+  const safeTransactions = toArray<CreditTransaction>(transactions);
 
   const buyProduct = async (productId: string) => {
     if (!requireLogin()) return;
@@ -1850,8 +1936,8 @@ function BillingPage({
   };
 
   const productCards = [
-    ...products.credit_products.map((product) => ({ ...product, kind: 'credit' as const })),
-    ...products.subscription_products.map((product) => ({ ...product, kind: 'subscription' as const })),
+    ...safeProducts.credit_products.map((product: CreditProduct) => ({ ...product, kind: 'credit' as const })),
+    ...safeProducts.subscription_products.map((product: SubscriptionProduct) => ({ ...product, kind: 'subscription' as const })),
   ];
 
   return (
@@ -1912,8 +1998,8 @@ function BillingPage({
               <b>{pendingOrder.status === 'paid' ? '已支付' : '等待支付'}</b>
             </div>
           )}
-          {transactions.length === 0 && <p className="muted">暂无积分流水。</p>}
-          {transactions.map((tx) => (
+          {safeTransactions.length === 0 && <p className="muted">暂无积分流水。</p>}
+          {safeTransactions.map((tx: CreditTransaction) => (
             <div className="order-row" key={tx.id}>
               <span>{tx.description || featureNameLabel(tx.feature_key) || tx.type}</span>
               <b>{tx.delta > 0 ? `+${tx.delta}` : tx.delta}</b>
@@ -1966,6 +2052,15 @@ function ProfilePage({
     const featureKey = job.metadata?.feature_key;
     return typeof featureKey === 'string' && featureKey ? featureKey : job.type;
   };
+  const safeJobs = toArray<JobModel>(jobs);
+  const textToImageJobCount = safeJobs.filter((job: JobModel) => job.type === 'text_to_image').length;
+  const imageToImageJobCount = safeJobs.filter((job: JobModel) => jobFeatureKey(job) === 'image_to_image').length;
+  const inpaintJobCount = safeJobs.filter(
+    (job: JobModel) => jobFeatureKey(job) === 'inpaint' || job.type === 'edit_image',
+  ).length;
+  const oldPhotoRestoreJobCount = safeJobs.filter(
+    (job: JobModel) => jobFeatureKey(job) === 'old_photo_restore',
+  ).length;
 
   if (!authReady) return <div className="loading-page">正在加载账号信息...</div>;
   if (!user) {
@@ -2000,23 +2095,23 @@ function ProfilePage({
           </div>
           <div className="stats-grid">
             <article>
-              <strong>{jobs.length}</strong>
+              <strong>{safeJobs.length}</strong>
               <span>累计任务</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => job.type === 'text_to_image').length}</strong>
+              <strong>{textToImageJobCount}</strong>
               <span>文生图</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'image_to_image').length}</strong>
+              <strong>{imageToImageJobCount}</strong>
               <span>图生图</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'inpaint' || job.type === 'edit_image').length}</strong>
+              <strong>{inpaintJobCount}</strong>
               <span>局部编辑</span>
             </article>
             <article>
-              <strong>{jobs.filter((job) => jobFeatureKey(job) === 'old_photo_restore').length}</strong>
+              <strong>{oldPhotoRestoreJobCount}</strong>
               <span>老照片修复</span>
             </article>
             <article>
