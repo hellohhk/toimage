@@ -1484,6 +1484,12 @@ function PromptHelper({
                   value={generalFields.subject}
                 />
                 <TextField
+                  label="主体行为"
+                  onChange={(value) => updateGeneral('actionState', value)}
+                  placeholder="例如：正在奔跑 / 回头微笑 / 坐在窗边阅读 / 手持咖啡走在街头 / 跳跃接住飞盘"
+                  value={generalFields.actionState}
+                />
+                <TextField
                   label="场景"
                   onChange={(value) => updateGeneral('scene', value)}
                   placeholder="例如：在清晨的花园中 / 在雨夜的东京街头 / 在简洁的白色摄影棚里"

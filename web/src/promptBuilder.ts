@@ -2,6 +2,7 @@ import type { EditPromptFields, GeneralPromptFields, PosterPromptFields, PromptB
 
 export const emptyGeneralFields: GeneralPromptFields = {
   subject: '',
+  actionState: '',
   scene: '',
   style: '',
   composition: '',
@@ -49,6 +50,7 @@ function withoutEmpty<T extends object>(fields: T): Partial<T> {
 export function buildGeneralPrompt(fields: GeneralPromptFields): string {
   const parts = [
     clean(fields.subject),
+    clean(fields.actionState),
     clean(fields.scene),
     clean(fields.style),
     clean(fields.composition),

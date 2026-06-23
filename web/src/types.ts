@@ -186,6 +186,7 @@ export interface RedeemCodeResult {
 
 export interface GeneralPromptFields {
   subject: string;
+  actionState: string;
   scene: string;
   style: string;
   composition: string;
