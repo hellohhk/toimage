@@ -102,6 +102,8 @@ export interface ZpayConfigPayload {
   site_name: string;
   pid: string;
   cid: string;
+  alipay_cid: string;
+  wxpay_cid: string;
   key_configured: boolean;
   key_masked: string;
   sign_type: string;
@@ -119,6 +121,8 @@ export interface ZpayConfigUpdatePayload {
   site_name: string;
   pid: string;
   cid: string;
+  alipay_cid: string;
+  wxpay_cid: string;
   key?: string | null;
   sign_type: string;
   submit_path: string;

@@ -22,7 +22,9 @@ def _zpay_config() -> ZpayInternalConfig:
         gateway_url="https://zpay.example.com",
         site_name="SuiXin Image",
         pid="1001",
-        cid="1234",
+        cid="",
+        alipay_cid="1234",
+        wxpay_cid="5678",
         key="merchant-secret",
         sign_type="MD5",
         submit_path="/submit.php",
@@ -78,6 +80,20 @@ def test_zpay_sign_excludes_sign_type_sign_and_empty_values():
     assert sign_zpay_params(params, "merchant-secret") == __import__("hashlib").md5(raw.encode("utf-8")).hexdigest()
 
 
+def test_zpay_sign_includes_non_empty_cid():
+    params = {
+        "pid": "1001",
+        "type": "alipay",
+        "cid": "1234,5678",
+        "out_trade_no": "ZP1",
+        "money": "9.90",
+        "name": "100 credits",
+        "sign_type": "MD5",
+    }
+    raw = "cid=1234,5678&money=9.90&name=100 credits&out_trade_no=ZP1&pid=1001&type=alipaymerchant-secret"
+    assert sign_zpay_params(params, "merchant-secret") == __import__("hashlib").md5(raw.encode("utf-8")).hexdigest()
+
+
 class TestAdminZpaySecureConfig:
     async def test_zpay_key_save_requires_encryption_key(self, monkeypatch):
         monkeypatch.delenv("CONFIG_ENCRYPTION_KEY", raising=False)
@@ -128,6 +144,8 @@ class TestAdminZpaySecureConfig:
                     site_name="SuiXin Image",
                     pid="1001",
                     cid="1234,5678",
+                    alipay_cid="1234",
+                    wxpay_cid="5678",
                     key="merchant-secret",
                     sign_type="MD5",
                     submit_path="/submit.php",
@@ -145,9 +163,13 @@ class TestAdminZpaySecureConfig:
         assert stored.config_key == "zpay"
         assert stored_value["key_ciphertext"] != "merchant-secret"
         assert stored_value["cid"] == "1234,5678"
+        assert stored_value["alipay_cid"] == "1234"
+        assert stored_value["wxpay_cid"] == "5678"
         assert decrypt_config_value(stored_value["key_ciphertext"]) == "merchant-secret"
         assert response.key_configured is True
         assert response.cid == "1234,5678"
+        assert response.alipay_cid == "1234"
+        assert response.wxpay_cid == "5678"
         assert "key_ciphertext" not in response.model_dump()
         assert "merchant-secret" not in str(response.model_dump())
 
@@ -177,6 +199,10 @@ class TestAdminZpaySecureConfig:
 
         assert response.cid == ""
         assert internal.cid == ""
+        assert response.alipay_cid == ""
+        assert response.wxpay_cid == ""
+        assert internal.alipay_cid == ""
+        assert internal.wxpay_cid == ""
 
     async def test_zpay_empty_key_keeps_existing_ciphertext(self, monkeypatch):
         monkeypatch.setenv("CONFIG_ENCRYPTION_KEY", "test-encryption-key")
@@ -254,10 +280,49 @@ class TestZpayService:
         assert query["sitename"] == ["SuiXin Image"]
         assert query["cid"] == ["1234"]
         assert "sign" in query
+        signed_params = {key: values[0] for key, values in query.items() if key != "sign"}
+        assert query["sign"][0] == sign_zpay_params(signed_params, "merchant-secret")
         service.repo.create_payment.assert_awaited_once()
         assert service.repo.create_payment.call_args.kwargs["platform"] == "zpay"
         assert service.repo.create_payment.call_args.kwargs["transaction_id"] is None
         assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["cid"] == "1234"
+
+    async def test_create_order_uses_pay_type_specific_wxpay_cid(self, user_a_id):
+        session = MagicMock()
+        service = ZpayService(session)
+        product = _product()
+        payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
+        service._load_enabled_config = AsyncMock(return_value=_zpay_config())
+        service.repo.get_product = AsyncMock(return_value=product)
+        service.repo.create_payment = AsyncMock(return_value=payment)
+        service._new_out_trade_no = lambda: payment.order_id
+
+        result = await service.create_order(user_id=user_a_id, product_id="credits_100", pay_type="wxpay")
+
+        query = parse_qs(urlparse(result.pay_url).query)
+        assert query["type"] == ["wxpay"]
+        assert query["cid"] == ["5678"]
+        assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["cid"] == "5678"
+
+    async def test_create_order_falls_back_to_global_cid(self, user_a_id):
+        session = MagicMock()
+        service = ZpayService(session)
+        product = _product()
+        payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
+        config = _zpay_config()
+        config.cid = "9999"
+        config.alipay_cid = ""
+        config.wxpay_cid = ""
+        service._load_enabled_config = AsyncMock(return_value=config)
+        service.repo.get_product = AsyncMock(return_value=product)
+        service.repo.create_payment = AsyncMock(return_value=payment)
+        service._new_out_trade_no = lambda: payment.order_id
+
+        result = await service.create_order(user_id=user_a_id, product_id="credits_100", pay_type="alipay")
+
+        query = parse_qs(urlparse(result.pay_url).query)
+        assert query["cid"] == ["9999"]
+        assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["cid"] == "9999"
 
     async def test_create_order_api_mode_returns_qr_code(self, user_a_id):
         session = MagicMock()
@@ -303,6 +368,8 @@ class TestZpayService:
         payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
         config = _zpay_config()
         config.cid = ""
+        config.alipay_cid = ""
+        config.wxpay_cid = ""
         service._load_enabled_config = AsyncMock(return_value=config)
         service.repo.get_product = AsyncMock(return_value=product)
         service.repo.create_payment = AsyncMock(return_value=payment)

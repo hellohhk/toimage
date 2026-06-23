@@ -109,6 +109,8 @@ class ZpaySecureConfigUpdateRequest(BaseModel):
     site_name: str = Field(default="SuiXin Image", max_length=120)
     pid: str = Field(default="", max_length=128)
     cid: str = Field(default="", max_length=512)
+    alipay_cid: str = Field(default="", max_length=512)
+    wxpay_cid: str = Field(default="", max_length=512)
     key: str | None = Field(default=None, max_length=2048)
     sign_type: str = Field(default="MD5", max_length=16)
     submit_path: str = Field(default="/submit.php", max_length=256)
@@ -127,6 +129,8 @@ class ZpaySecureConfigResponse(BaseModel):
     site_name: str
     pid: str
     cid: str
+    alipay_cid: str
+    wxpay_cid: str
     key_configured: bool
     key_masked: str
     sign_type: str
@@ -146,6 +150,8 @@ class ZpayInternalConfig(BaseModel):
     site_name: str = "SuiXin Image"
     pid: str
     cid: str = ""
+    alipay_cid: str = ""
+    wxpay_cid: str = ""
     key: str
     sign_type: str
     submit_path: str

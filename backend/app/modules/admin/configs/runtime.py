@@ -76,6 +76,8 @@ def load_zpay_runtime_config() -> ZpayInternalConfig | None:
             site_name=str(value.get("site_name", "SuiXin Image")),
             pid=str(value.get("pid", "")),
             cid=str(value.get("cid", "")),
+            alipay_cid=str(value.get("alipay_cid", "")),
+            wxpay_cid=str(value.get("wxpay_cid", "")),
             key=decrypt_config_value(key_ciphertext) if key_ciphertext else "",
             sign_type=str(value.get("sign_type", "MD5")),
             submit_path=str(value.get("submit_path", "/submit.php")),

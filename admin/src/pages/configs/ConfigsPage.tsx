@@ -595,6 +595,8 @@ function ZpayConfigPanel() {
         site_name: values.site_name,
         pid: values.pid,
         cid: values.cid?.trim() || '',
+        alipay_cid: values.alipay_cid?.trim() || '',
+        wxpay_cid: values.wxpay_cid?.trim() || '',
         key: values.key?.trim() || undefined,
         sign_type: values.sign_type,
         submit_path: values.submit_path,
@@ -637,8 +639,14 @@ function ZpayConfigPanel() {
         <Form.Item label="PID" name="pid" rules={[{ required: true, message: '请输入商户 PID' }]}>
           <Input className="config-input-wide" />
         </Form.Item>
-        <Form.Item label="CID 支付渠道" name="cid">
-          <Input className="config-input-wide" placeholder="可填单个渠道 ID，或多个用英文逗号分隔；留空则随机调用" />
+        <Form.Item label="通用 CID 支付渠道" name="cid">
+          <Input className="config-input-wide" placeholder="可填默认渠道 ID；专用渠道为空时使用，留空则随机调用" />
+        </Form.Item>
+        <Form.Item label="支付宝 CID 支付渠道" name="alipay_cid">
+          <Input className="config-input-wide" placeholder="例如：1234 或 1234,5678；仅 type=alipay 时使用" />
+        </Form.Item>
+        <Form.Item label="微信 CID 支付渠道" name="wxpay_cid">
+          <Input className="config-input-wide" placeholder="例如：9012 或 9012,3456；仅 type=wxpay 时使用" />
         </Form.Item>
         <Form.Item label="Sign Type" name="sign_type" rules={[{ required: true, message: '请输入签名类型' }]}>
           <Input className="config-input-number" placeholder="MD5" />

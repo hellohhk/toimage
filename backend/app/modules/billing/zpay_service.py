@@ -110,7 +110,7 @@ class ZpayService:
             raise AppException("PRODUCT_PRICE_INVALID", "Product price is not configured", status.HTTP_400_BAD_REQUEST)
 
         out_trade_no = self._new_out_trade_no()
-        cid = config.cid.strip()
+        cid = self._cid_for_pay_type(config, pay_type)
         raw_receipt = {
             "provider": ZPAY_PLATFORM,
             "status": "pending",
@@ -172,6 +172,14 @@ class ZpayService:
             pay_url=pay_url,
             payment_mode=payment_mode,
         )
+
+    @staticmethod
+    def _cid_for_pay_type(config: ZpayInternalConfig, pay_type: str) -> str:
+        if pay_type == "alipay":
+            return config.alipay_cid.strip() or config.cid.strip()
+        if pay_type == "wxpay":
+            return config.wxpay_cid.strip() or config.cid.strip()
+        return config.cid.strip()
 
     async def get_user_order_status(self, *, user_id: uuid.UUID, order_id: uuid.UUID) -> BillingOrderStatus:
         payment = await self.repo.get_payment_by_id(order_id, user_id=user_id)
