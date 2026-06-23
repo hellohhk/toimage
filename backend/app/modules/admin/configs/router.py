@@ -3,7 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_session
 from app.core.responses import success
-from app.modules.admin.configs.schemas import AdminConfigListFilter, AdminConfigUpdateRequest
+from app.modules.admin.configs.schemas import (
+    AccountCreationConfigUpdateRequest,
+    AdminConfigListFilter,
+    AdminConfigUpdateRequest,
+)
 from app.modules.admin.configs.secure_schemas import (
     ImageModelSecureConfigUpdateRequest,
     SecureConfigTestResponse,
@@ -129,6 +133,30 @@ async def test_secure_zpay_config(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     result = await AdminSecureConfigService(session).test_zpay()
+    return success(result.model_dump())
+
+
+@router.get("/account-creation")
+async def get_account_creation_config(
+    _current_admin: AdminUser = Depends(require_admin_permission("configs:view")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    result = await AdminConfigService(session).get_account_creation_config()
+    return success(result.model_dump())
+
+
+@router.put("/account-creation")
+async def update_account_creation_config(
+    data: AccountCreationConfigUpdateRequest,
+    request: Request,
+    current_admin: AdminUser = Depends(require_admin_permission("configs:update")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    result = await AdminConfigService(session).update_account_creation_config(
+        data=data,
+        admin=current_admin,
+        request=request,
+    )
     return success(result.model_dump())
 
 

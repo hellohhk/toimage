@@ -36,6 +36,14 @@ export interface ConfigUpdatePayload {
   description?: string | null;
 }
 
+export interface AccountCreationConfigPayload {
+  initial_credits: number;
+}
+
+export interface AccountCreationConfigUpdatePayload {
+  initial_credits: number;
+}
+
 export interface SmtpConfigPayload {
   enabled: boolean;
   host: string;
@@ -140,4 +148,8 @@ export const configsService = {
     request<ZpayConfigPayload>({ method: 'PUT', url: '/configs/zpay', data }),
   testZpay: () =>
     request<{ ok: boolean }>({ method: 'POST', url: '/configs/zpay/test' }),
+  getAccountCreation: () =>
+    request<AccountCreationConfigPayload>({ method: 'GET', url: '/configs/account-creation' }),
+  updateAccountCreation: (data: AccountCreationConfigUpdatePayload) =>
+    request<AccountCreationConfigPayload>({ method: 'PUT', url: '/configs/account-creation', data }),
 };

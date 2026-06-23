@@ -20,6 +20,7 @@ from app.modules.auth.security import (
     verify_code,
     verify_password,
 )
+from app.modules.admin.configs.service import AdminConfigService
 from app.modules.admin.configs.secure_service import AdminSecureConfigService
 from app.modules.admin.configs.secure_mail import SmtpMailer, SmtpRuntimeConfig
 from app.modules.auth.sms import SmsProvider, get_sms_provider
@@ -330,17 +331,17 @@ class AuthService:
     async def _initialize_new_user_wallet(self, user_id: uuid.UUID) -> None:
         billing = BillingRepository(self.session)
         wallet = await billing.create_wallet_if_not_exists(user_id)
-        bonus_credits = get_settings().new_user_bonus_credits
-        if bonus_credits > 0:
-            wallet.balance += bonus_credits
+        initial_credits = await AdminConfigService(self.session).get_account_creation_initial_credits()
+        if initial_credits > 0:
+            wallet.balance += initial_credits
             await billing._record_transaction(
                 user_id=user_id,
                 wallet_id=wallet.id,
                 tx_type="admin_adjust",
-                amount=bonus_credits,
+                amount=initial_credits,
                 balance_after=wallet.balance,
-                description="New user bonus credits",
-                idempotency_key=f"new_user_bonus:{user_id}",
+                description="New user initial credits",
+                idempotency_key=f"new_user_initial_credits:{user_id}",
             )
             await self.session.flush()
 

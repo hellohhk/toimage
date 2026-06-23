@@ -7,7 +7,7 @@ import pytest
 from app.modules.admin.announcements.service import AdminAnnouncementService
 from app.modules.admin.auth.service import create_admin_jwt
 from app.modules.admin.configs.encryption import decrypt_config_value, encrypt_config_value
-from app.modules.admin.configs.schemas import AdminConfigUpdateRequest
+from app.modules.admin.configs.schemas import AccountCreationConfigUpdateRequest, AdminConfigUpdateRequest
 from app.modules.admin.configs.secure_schemas import (
     ImageModelSecureConfigUpdateRequest,
     SmtpInternalConfig,
@@ -215,6 +215,58 @@ class TestAdminConfigsAPI:
         assert "key_ciphertext" not in response.json()["data"]
         mock_get_zpay.assert_awaited_once()
 
+    @patch("app.modules.admin.dependencies.get_admin_permissions")
+    @patch("app.modules.admin.dependencies._load_admin")
+    @patch("app.modules.admin.configs.service.AdminConfigService.get_account_creation_config")
+    def test_get_account_creation_config_uses_target_route(
+        self,
+        mock_get_account_creation_config,
+        mock_load_admin,
+        mock_get_permissions,
+        client,
+    ):
+        admin = mock_admin(permissions=["configs:view"])
+        mock_load_admin.return_value = admin
+        mock_get_permissions.return_value = {"configs:view"}
+        mock_get_account_creation_config.return_value = MagicMock(model_dump=lambda: {"initial_credits": 20})
+        token = create_admin_jwt(admin)
+
+        response = client.get(
+            "/v1/admin/configs/account-creation",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200, response.json()
+        assert response.json()["data"]["initial_credits"] == 20
+        mock_get_account_creation_config.assert_awaited_once()
+
+    @patch("app.modules.admin.dependencies.get_admin_permissions")
+    @patch("app.modules.admin.dependencies._load_admin")
+    @patch("app.modules.admin.configs.service.AdminConfigService.update_account_creation_config")
+    def test_update_account_creation_config_uses_target_route(
+        self,
+        mock_update_account_creation_config,
+        mock_load_admin,
+        mock_get_permissions,
+        client,
+    ):
+        admin = mock_admin(permissions=["configs:update"])
+        mock_load_admin.return_value = admin
+        mock_get_permissions.return_value = {"configs:update"}
+        mock_update_account_creation_config.return_value = MagicMock(model_dump=lambda: {"initial_credits": 66})
+        token = create_admin_jwt(admin)
+
+        response = client.put(
+            "/v1/admin/configs/account-creation",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"initial_credits": 66},
+        )
+
+        assert response.status_code == 200, response.json()
+        assert response.json()["data"]["initial_credits"] == 66
+        mock_update_account_creation_config.assert_awaited_once()
+        assert mock_update_account_creation_config.call_args.kwargs["data"].initial_credits == 66
+
     def test_user_token_cannot_access_zpay_admin_config(self, client, auth_a):
         response = client.get("/v1/admin/configs/zpay", headers=auth_a)
 
@@ -297,6 +349,27 @@ class TestAdminAnnouncementsAPI:
 
 
 class TestAdminConfigService:
+    async def test_account_creation_config_save_and_read(self):
+        session = MagicMock()
+        session.flush = AsyncMock()
+        session.refresh = AsyncMock()
+        service = AdminConfigService(session)
+        service._get_config = AsyncMock(return_value=None)
+        admin = mock_admin()
+
+        with patch("app.modules.admin.configs.service.AdminAuditService.log_action", new_callable=AsyncMock) as mock_log:
+            response = await service.update_account_creation_config(
+                data=AccountCreationConfigUpdateRequest(initial_credits=25),
+                admin=admin,
+                request=None,
+            )
+
+        stored = session.add.call_args.args[0]
+        assert stored.config_key == "account_creation"
+        assert stored.config_value == {"initial_credits": 25}
+        assert response.initial_credits == 25
+        mock_log.assert_awaited_once()
+
     async def test_upsert_config_updates_jsonb_value_and_writes_audit(self):
         session = AsyncMock()
         config = mock_config(config_value=False)

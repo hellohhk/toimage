@@ -20,6 +20,8 @@ from app.main import app
 from app.modules.admin.configs.secure_schemas import SmtpInternalConfig
 from app.modules.auth import dependencies as auth_dependencies
 from app.modules.auth.security import verify_code
+from app.modules.admin.models import AppConfig
+from app.modules.billing.models import CreditTransaction, CreditWallet
 from app.modules.users.models import LoginLog, User, VerificationCode
 
 
@@ -133,6 +135,41 @@ async def _user_by_email(session_factory, email: str) -> User:
         user = result.scalar_one()
         session.expunge(user)
         return user
+
+
+async def _wallet_by_user_id(session_factory, user_id) -> CreditWallet:
+    async with session_factory() as session:
+        result = await session.execute(
+            select(CreditWallet).where(CreditWallet.user_id == user_id).limit(1),
+        )
+        wallet = result.scalar_one()
+        session.expunge(wallet)
+        return wallet
+
+
+async def _latest_credit_transaction(session_factory, user_id) -> CreditTransaction:
+    async with session_factory() as session:
+        result = await session.execute(
+            select(CreditTransaction)
+            .where(CreditTransaction.user_id == user_id)
+            .order_by(CreditTransaction.created_at.desc())
+            .limit(1),
+        )
+        transaction = result.scalar_one()
+        session.expunge(transaction)
+        return transaction
+
+
+async def _set_account_creation_config(session_factory, initial_credits: int) -> None:
+    async with session_factory() as session:
+        session.add(
+            AppConfig(
+                config_key="account_creation",
+                config_value={"initial_credits": initial_credits},
+                description="Initial credits granted when a user account is created",
+            ),
+        )
+        await session.commit()
 
 
 async def _latest_code(session_factory, email: str, purpose: str) -> VerificationCode:
@@ -414,6 +451,20 @@ def test_register_email_code_success(auth_client, auth_session_factory):
     user = _run(_user_by_email(auth_session_factory, "alice@example.com"))
     assert user.email_verified is True
     assert _run(_login_log_count(auth_session_factory, "alice@example.com", "register_email_code", True)) == 1
+
+
+def test_register_email_code_uses_admin_initial_credits_config(auth_client, auth_session_factory):
+    _run(_set_account_creation_config(auth_session_factory, 37))
+
+    data = _register_email(auth_client)
+    user = _run(_user_by_email(auth_session_factory, data["user"]["email"]))
+    wallet = _run(_wallet_by_user_id(auth_session_factory, user.id))
+    transaction = _run(_latest_credit_transaction(auth_session_factory, user.id))
+
+    assert wallet.balance == 37
+    assert transaction.amount == 37
+    assert transaction.balance_after == 37
+    assert transaction.description == "New user initial credits"
 
 
 def test_duplicate_email_register_fails(auth_client):

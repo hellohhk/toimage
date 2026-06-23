@@ -22,6 +22,7 @@ import Permission from '../../components/Permission';
 import { isApiErrorHandled } from '../../services/api';
 import {
   configsService,
+  type AccountCreationConfigPayload,
   type ConfigListParams,
   type ConfigPayload,
   type ImageModelConfigPayload,
@@ -40,6 +41,8 @@ type ConfigFormValues = {
   value: string;
   description?: string;
 };
+
+type AccountCreationFormValues = AccountCreationConfigPayload;
 
 type SmtpFormValues = Omit<SmtpConfigPayload, 'password_configured' | 'password_masked'> & {
   password?: string;
@@ -70,12 +73,73 @@ export default function ConfigsPage() {
         defaultActiveKey="general"
         items={[
           { key: 'general', label: '通用配置', children: <GeneralConfigs /> },
+          { key: 'account-creation', label: '账号创建', children: <AccountCreationConfigPanel /> },
           { key: 'smtp', label: 'SMTP', children: <SmtpConfigPanel /> },
           { key: 'image-model', label: '图像模型', children: <ImageModelConfigPanel /> },
           { key: 'zpay', label: 'Zpay 易支付', children: <ZpayConfigPanel /> },
         ]}
       />
     </PageContainer>
+  );
+}
+
+function AccountCreationConfigPanel() {
+  const [form] = Form.useForm<AccountCreationFormValues>();
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await configsService.getAccountCreation();
+      form.setFieldsValue(data);
+    } finally {
+      setLoading(false);
+    }
+  }, [form]);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      void load();
+    });
+  }, [load]);
+
+  const submit = async () => {
+    const values = await form.validateFields();
+    const initialCredits = Math.trunc(Number(values.initial_credits ?? 0));
+    setSubmitting(true);
+    try {
+      await configsService.updateAccountCreation({
+        initial_credits: initialCredits,
+      });
+      message.success('账号创建配置已保存');
+      await load();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Form<AccountCreationFormValues> form={form} layout="vertical" disabled={loading} className="config-secure-form">
+      <Alert
+        type="info"
+        showIcon
+        message="该配置只影响保存后新创建的账号，不会修改已有用户的积分余额。"
+        className="config-secure-alert"
+      />
+      <Form.Item
+        label="新账号初始积分"
+        name="initial_credits"
+        rules={[{ required: true, message: '请输入新账号初始积分' }]}
+      >
+        <InputNumber min={0} max={1000000} precision={0} className="config-input-number" />
+      </Form.Item>
+      <Space>
+        <Permission permission="configs:update">
+          <Button type="primary" loading={submitting} onClick={submit}>保存账号创建配置</Button>
+        </Permission>
+      </Space>
+    </Form>
   );
 }
 

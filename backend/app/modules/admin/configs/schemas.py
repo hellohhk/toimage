@@ -20,6 +20,18 @@ class AdminConfigUpdateRequest(BaseModel):
     description: str | None = None
 
 
+class AccountCreationConfigUpdateRequest(BaseModel):
+    model_config = _admin_config_config
+
+    initial_credits: int = Field(default=0, ge=0, le=1_000_000)
+
+
+class AccountCreationConfigResponse(BaseModel):
+    model_config = _admin_config_config
+
+    initial_credits: int
+
+
 class Pagination(BaseModel):
     model_config = _admin_config_config
 
