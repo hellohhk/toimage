@@ -101,6 +101,7 @@ export interface ZpayConfigPayload {
   gateway_url: string;
   site_name: string;
   pid: string;
+  cid: string;
   key_configured: boolean;
   key_masked: string;
   sign_type: string;
@@ -117,6 +118,7 @@ export interface ZpayConfigUpdatePayload {
   gateway_url: string;
   site_name: string;
   pid: string;
+  cid: string;
   key?: string | null;
   sign_type: string;
   submit_path: string;

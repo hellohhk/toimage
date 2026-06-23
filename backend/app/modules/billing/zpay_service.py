@@ -110,6 +110,15 @@ class ZpayService:
             raise AppException("PRODUCT_PRICE_INVALID", "Product price is not configured", status.HTTP_400_BAD_REQUEST)
 
         out_trade_no = self._new_out_trade_no()
+        cid = config.cid.strip()
+        raw_receipt = {
+            "provider": ZPAY_PLATFORM,
+            "status": "pending",
+            "pay_type": pay_type,
+            "payment_mode": payment_mode,
+        }
+        if cid:
+            raw_receipt["cid"] = cid
         payment = await self.repo.create_payment(
             user_id=user_id,
             platform=ZPAY_PLATFORM,
@@ -119,12 +128,7 @@ class ZpayService:
             order_id=out_trade_no,
             amount_cents=product.price_cents,
             currency=product.currency or "CNY",
-            raw_receipt={
-                "provider": ZPAY_PLATFORM,
-                "status": "pending",
-                "pay_type": pay_type,
-                "payment_mode": payment_mode,
-            },
+            raw_receipt=raw_receipt,
         )
 
         base_params = {
@@ -136,6 +140,8 @@ class ZpayService:
             "name": product.name,
             "money": _cents_to_yuan(product.price_cents),
         }
+        if cid:
+            base_params["cid"] = cid
         if payment_mode == "api":
             api_params = {
                 **base_params,

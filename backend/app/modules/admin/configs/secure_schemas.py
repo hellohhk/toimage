@@ -108,6 +108,7 @@ class ZpaySecureConfigUpdateRequest(BaseModel):
     gateway_url: str = Field(default="https://zpayz.cn", max_length=1024)
     site_name: str = Field(default="SuiXin Image", max_length=120)
     pid: str = Field(default="", max_length=128)
+    cid: str = Field(default="", max_length=512)
     key: str | None = Field(default=None, max_length=2048)
     sign_type: str = Field(default="MD5", max_length=16)
     submit_path: str = Field(default="/submit.php", max_length=256)
@@ -125,6 +126,7 @@ class ZpaySecureConfigResponse(BaseModel):
     gateway_url: str
     site_name: str
     pid: str
+    cid: str
     key_configured: bool
     key_masked: str
     sign_type: str
@@ -143,6 +145,7 @@ class ZpayInternalConfig(BaseModel):
     gateway_url: str
     site_name: str = "SuiXin Image"
     pid: str
+    cid: str = ""
     key: str
     sign_type: str
     submit_path: str

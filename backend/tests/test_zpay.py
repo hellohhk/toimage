@@ -22,6 +22,7 @@ def _zpay_config() -> ZpayInternalConfig:
         gateway_url="https://zpay.example.com",
         site_name="SuiXin Image",
         pid="1001",
+        cid="1234",
         key="merchant-secret",
         sign_type="MD5",
         submit_path="/submit.php",
@@ -126,6 +127,7 @@ class TestAdminZpaySecureConfig:
                     gateway_url="https://zpay.example.com",
                     site_name="SuiXin Image",
                     pid="1001",
+                    cid="1234,5678",
                     key="merchant-secret",
                     sign_type="MD5",
                     submit_path="/submit.php",
@@ -142,10 +144,39 @@ class TestAdminZpaySecureConfig:
         stored_value = stored.config_value
         assert stored.config_key == "zpay"
         assert stored_value["key_ciphertext"] != "merchant-secret"
+        assert stored_value["cid"] == "1234,5678"
         assert decrypt_config_value(stored_value["key_ciphertext"]) == "merchant-secret"
         assert response.key_configured is True
+        assert response.cid == "1234,5678"
         assert "key_ciphertext" not in response.model_dump()
         assert "merchant-secret" not in str(response.model_dump())
+
+    async def test_legacy_zpay_config_defaults_cid_to_empty(self):
+        config = mock_config(
+            config_key="zpay",
+            config_value={
+                "enabled": True,
+                "gateway_url": "https://zpay.example.com",
+                "site_name": "SuiXin Image",
+                "pid": "1001",
+                "key_ciphertext": "",
+                "sign_type": "MD5",
+                "submit_path": "/submit.php",
+                "mapi_path": "/mapi.php",
+                "api_path": "/api.php",
+                "supported_pay_types": ["alipay"],
+                "notify_url": "https://api.example.com/v1/billing/zpay/notify",
+                "return_url": "https://app.example.com/payment/result",
+            },
+        )
+        service = AdminSecureConfigService(MagicMock())
+        service._get_config = AsyncMock(return_value=config)
+
+        response = await service.get_zpay()
+        internal = await service.get_zpay_internal()
+
+        assert response.cid == ""
+        assert internal.cid == ""
 
     async def test_zpay_empty_key_keeps_existing_ciphertext(self, monkeypatch):
         monkeypatch.setenv("CONFIG_ENCRYPTION_KEY", "test-encryption-key")
@@ -221,10 +252,12 @@ class TestZpayService:
         assert query["money"] == ["9.90"]
         assert query["out_trade_no"] == [payment.order_id]
         assert query["sitename"] == ["SuiXin Image"]
+        assert query["cid"] == ["1234"]
         assert "sign" in query
         service.repo.create_payment.assert_awaited_once()
         assert service.repo.create_payment.call_args.kwargs["platform"] == "zpay"
         assert service.repo.create_payment.call_args.kwargs["transaction_id"] is None
+        assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["cid"] == "1234"
 
     async def test_create_order_api_mode_returns_qr_code(self, user_a_id):
         session = MagicMock()
@@ -259,7 +292,27 @@ class TestZpayService:
         api_params = mock_api.call_args.args[1]
         assert api_params["clientip"] == "203.0.113.9"
         assert api_params["device"] == "pc"
+        assert api_params["cid"] == "1234"
+        assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["cid"] == "1234"
         assert service.repo.create_payment.call_args.kwargs["raw_receipt"]["payment_mode"] == "api"
+
+    async def test_create_order_omits_empty_cid(self, user_a_id):
+        session = MagicMock()
+        service = ZpayService(session)
+        product = _product()
+        payment = _payment(user_id=user_a_id, product_id=product.product_id, amount_cents=product.price_cents)
+        config = _zpay_config()
+        config.cid = ""
+        service._load_enabled_config = AsyncMock(return_value=config)
+        service.repo.get_product = AsyncMock(return_value=product)
+        service.repo.create_payment = AsyncMock(return_value=payment)
+        service._new_out_trade_no = lambda: payment.order_id
+
+        result = await service.create_order(user_id=user_a_id, product_id="credits_100", pay_type="alipay")
+
+        query = parse_qs(urlparse(result.pay_url).query)
+        assert "cid" not in query
+        assert "cid" not in service.repo.create_payment.call_args.kwargs["raw_receipt"]
 
     async def test_create_order_uses_zpay_product_lookup_compatible_with_web_products(self, user_a_id):
         service = ZpayService(MagicMock())
@@ -393,6 +446,9 @@ class TestZpayAPI:
                 description="Generate image",
                 related_job_id=job_id,
                 related_payment_id=None,
+                related_redeem_code_id=None,
+                feature_key=None,
+                credit_cost=None,
                 created_at=now,
             )
         ])

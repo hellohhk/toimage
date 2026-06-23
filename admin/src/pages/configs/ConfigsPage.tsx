@@ -594,6 +594,7 @@ function ZpayConfigPanel() {
         gateway_url: values.gateway_url,
         site_name: values.site_name,
         pid: values.pid,
+        cid: values.cid?.trim() || '',
         key: values.key?.trim() || undefined,
         sign_type: values.sign_type,
         submit_path: values.submit_path,
@@ -635,6 +636,9 @@ function ZpayConfigPanel() {
       <Space size={16} wrap className="full-width">
         <Form.Item label="PID" name="pid" rules={[{ required: true, message: '请输入商户 PID' }]}>
           <Input className="config-input-wide" />
+        </Form.Item>
+        <Form.Item label="CID 支付渠道" name="cid">
+          <Input className="config-input-wide" placeholder="可填单个渠道 ID，或多个用英文逗号分隔；留空则随机调用" />
         </Form.Item>
         <Form.Item label="Sign Type" name="sign_type" rules={[{ required: true, message: '请输入签名类型' }]}>
           <Input className="config-input-number" placeholder="MD5" />
