@@ -190,6 +190,41 @@ img {
   width: 100%;
 }
 
+.announcement-markdown-preview {
+  min-height: 180px;
+  padding: 16px;
+  border: 1px solid #d9d9d9;
+  border-radius: 8px;
+  background: #fff;
+  overflow: auto;
+}
+
+.announcement-markdown-preview img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.announcement-markdown-preview table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.announcement-markdown-preview th,
+.announcement-markdown-preview td {
+  padding: 8px;
+  border: 1px solid #e5e7eb;
+}
+
+.announcement-preview-empty {
+  min-height: 120px;
+  padding: 16px;
+  border: 1px dashed #d9d9d9;
+  border-radius: 8px;
+  color: #8c8c8c;
+  background: #fafafa;
+}
+
 .user-filter-keyword {
   width: 240px;
 }

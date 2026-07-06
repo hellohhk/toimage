@@ -489,3 +489,130 @@ class TestGetClient:
             c1 = get_openai_client()
             c2 = get_openai_client()
             assert c1 is c2
+
+
+def _backup_runtime_config(**overrides):
+    from app.modules.admin.configs.secure_schemas import ImageModelInternalConfig
+
+    data = {
+        "enabled": True,
+        "provider": "openai_compatible",
+        "base_url": "https://primary.example/v1",
+        "api_key": "sk-primary",
+        "model": "gpt-image-2",
+        "timeout_seconds": 180,
+        "backup_image_model_enabled": True,
+        "backup_image_model_base_url": "https://grsaiapi.com",
+        "backup_image_model_api_key": "backup-secret",
+        "backup_image_model_name": "gpt-image-2",
+        "backup_image_model_reply_type": "json",
+    }
+    data.update(overrides)
+    return ImageModelInternalConfig(**data)
+
+
+class TestGrsaiImageBackupClient:
+    def test_success_posts_normalized_endpoint_and_downloads_result(self):
+        from app.modules.ai.grsai_client import GrsaiImageBackupClient
+
+        fake_http = MagicMock()
+        fake_http.post.return_value = httpx.Response(
+            200,
+            json={
+                "id": "backup-task-1",
+                "status": "succeeded",
+                "results": [{"url": "https://files.example/result.png"}],
+            },
+            request=httpx.Request("POST", "https://grsaiapi.com/v1/api/generate"),
+        )
+        fake_http.get.return_value = httpx.Response(
+            200,
+            content=b"image-bytes",
+            headers={"content-type": "image/png"},
+            request=httpx.Request("GET", "https://files.example/result.png"),
+        )
+
+        with patch("app.modules.ai.grsai_client.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value = fake_http
+            client = GrsaiImageBackupClient(
+                _backup_runtime_config(
+                    backup_image_model_base_url="https://grsaiapi.com/v1/api/generate"
+                )
+            )
+            result = client.generate(prompt="a cat", aspect_ratio="1024x1024", result_count=1)
+
+        assert result.provider == "backup_grsai_gpt_image_2"
+        assert result.request_id == "backup-task-1"
+        assert result.images == [{"bytes": b"image-bytes", "mime_type": "image/png"}]
+        post_args = fake_http.post.call_args
+        assert post_args.args[0] == "https://grsaiapi.com/v1/api/generate"
+        assert post_args.kwargs["json"] == {
+            "model": "gpt-image-2",
+            "prompt": "a cat",
+            "images": [],
+            "aspectRatio": "1024x1024",
+            "replyType": "json",
+        }
+        assert post_args.kwargs["headers"]["Authorization"] == "Bearer backup-secret"
+
+    def test_violation_maps_to_content_error(self):
+        from app.modules.ai.grsai_client import GrsaiImageBackupClient
+
+        fake_http = MagicMock()
+        fake_http.post.return_value = httpx.Response(
+            200,
+            json={"id": "task", "status": "violation", "error": "content violation"},
+            request=httpx.Request("POST", "https://grsaiapi.com/v1/api/generate"),
+        )
+
+        with patch("app.modules.ai.grsai_client.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value = fake_http
+            client = GrsaiImageBackupClient(_backup_runtime_config())
+            with pytest.raises(Exception) as exc_info:
+                client.generate(prompt="bad prompt")
+
+        assert exc_info.value.code == "BACKUP_IMAGE_MODEL_CONTENT_VIOLATION"
+
+    @pytest.mark.parametrize(
+        "payload,expected_code",
+        [
+            ({"id": "task", "status": "succeeded", "results": []}, "BACKUP_IMAGE_MODEL_EMPTY_RESULTS"),
+            ({"id": "task", "status": "running"}, "BACKUP_IMAGE_MODEL_API_ERROR"),
+            ({"id": "task", "status": "failed", "error": "generate failed"}, "BACKUP_IMAGE_MODEL_API_ERROR"),
+        ],
+    )
+    def test_unsuccessful_business_status_raises(self, payload, expected_code):
+        from app.modules.ai.grsai_client import GrsaiImageBackupClient
+
+        fake_http = MagicMock()
+        fake_http.post.return_value = httpx.Response(
+            200,
+            json=payload,
+            request=httpx.Request("POST", "https://grsaiapi.com/v1/api/generate"),
+        )
+
+        with patch("app.modules.ai.grsai_client.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value = fake_http
+            client = GrsaiImageBackupClient(_backup_runtime_config())
+            with pytest.raises(Exception) as exc_info:
+                client.generate(prompt="a cat")
+
+        assert exc_info.value.code == expected_code
+
+
+class TestShouldFailover:
+    def test_retryable_errors_trigger_failover(self):
+        from app.core.exceptions import AppException
+        from app.modules.ai.grsai_client import should_failover
+
+        assert should_failover(AppException("OPENAI_TIMEOUT", "timeout", 504)) is True
+        assert should_failover(Exception("excessive system load")) is True
+        assert should_failover(Exception("server overloaded 503")) is True
+
+    def test_non_retryable_errors_do_not_trigger_failover(self):
+        from app.core.exceptions import AppException
+        from app.modules.ai.grsai_client import should_failover
+
+        assert should_failover(AppException("OPENAI_INVALID_REQUEST", "invalid request", 400)) is False
+        assert should_failover(Exception("invalid api key")) is False
+        assert should_failover(Exception("内容违规")) is False

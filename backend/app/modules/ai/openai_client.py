@@ -67,6 +67,9 @@ class ImageResult:
     elapsed_ms: float = 0.0
     """Time spent in the OpenAI API call."""
 
+    provider: str = "primary_openai_compatible"
+    """Provider identifier used for tracing."""
+
 
 # ─── OpenAI Client ──────────────────────────────────────────────────────────────
 

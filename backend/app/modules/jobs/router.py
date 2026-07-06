@@ -26,6 +26,42 @@ from app.modules.jobs.schemas import (
 router = APIRouter(prefix="/v1/jobs", tags=["jobs"])
 
 OUTPUT_ASSET_ROLES = {"output", "output_image"}
+USER_VISIBLE_JOB_FAILURE_CODE = "MODEL_CONNECTION_FAILED"
+USER_VISIBLE_JOB_FAILURE_MESSAGE = "由于网络波动，连接至模型失败，请稍后再试"
+USER_VISIBLE_FAILED_METADATA_KEYS = {
+    "edit_mode",
+    "feature_key",
+    "feature_name",
+    "image_asset_id",
+    "mask_asset_id",
+    "original_asset_id",
+    "prompt_blocks",
+    "quality",
+    "reference_asset_ids",
+    "reference_strength",
+    "restore_mode",
+    "size",
+    "style_preset",
+}
+
+
+def _user_visible_error_fields(job) -> tuple[str | None, str | None]:
+    if job.status == "failed":
+        return USER_VISIBLE_JOB_FAILURE_CODE, USER_VISIBLE_JOB_FAILURE_MESSAGE
+    return job.error_code, job.error_message
+
+
+def _user_visible_metadata(job) -> dict | None:
+    metadata = job.extra_metadata if isinstance(job.extra_metadata, dict) else None
+    if metadata is None:
+        return None
+    if job.status != "failed":
+        return metadata
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key in USER_VISIBLE_FAILED_METADATA_KEYS
+    } or None
 
 
 def _job_asset_to_response(job_asset) -> JobAssetResponse | None:
@@ -58,6 +94,7 @@ def _job_to_response(job) -> JobResponse:
     ]
     input_assets = [item for item in attached_assets if item.role not in OUTPUT_ASSET_ROLES]
     output_assets = [item for item in attached_assets if item.role in OUTPUT_ASSET_ROLES]
+    error_code, error_message = _user_visible_error_fields(job)
     return JobResponse(
         id=job.id,
         type=job.type,
@@ -73,14 +110,14 @@ def _job_to_response(job) -> JobResponse:
         credits_cost=job.credits_cost,
         subscription_quota_used=job.subscription_quota_used,
         credits_used=job.credits_used,
-        error_code=job.error_code,
-        error_message=job.error_message,
+        error_code=error_code,
+        error_message=error_message,
         created_at=job.created_at,
         updated_at=job.updated_at,
         queued_at=job.queued_at,
         started_at=job.started_at,
         finished_at=job.finished_at,
-        metadata=job.extra_metadata,
+        metadata=_user_visible_metadata(job),
         result_asset_ids=[item.asset_id for item in output_assets],
         input_assets=input_assets,
         output_assets=output_assets,
@@ -148,7 +185,7 @@ async def create_old_photo_restore(
     user_id: uuid.UUID = Depends(get_current_user_id),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """Create an old-photo restoration job with the backend default prompt."""
+    """Create an old-photo restoration job with the backend-managed prompt."""
     svc = JobService(session)
     try:
         job, task_id = await svc.create_old_photo_restore(user_id, request)

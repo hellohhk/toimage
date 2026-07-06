@@ -23,6 +23,9 @@ import {
   WandSparkles,
 } from 'lucide-react';
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import remarkGfm from 'remark-gfm';
 import { ApiError, api, authStorage } from './api';
 import { assetFilename, getImageDimensions, saveBlob } from './fileUtils';
 import {
@@ -46,6 +49,8 @@ import {
   emptyPosterFields,
 } from './promptBuilder';
 import type {
+  Announcement,
+  AnnouncementGroups,
   BillingOrderStatus,
   CreditProduct,
   CreditTransaction,
@@ -83,7 +88,62 @@ const navItems: Array<{ key: PageKey; label: string; icon: typeof Palette }> = [
 const ACTIVE_JOB_STORAGE_KEY = 'image_agent_web_active_job_id';
 const RUNNING_JOB_STATUSES = new Set<JobStatus>(['pending', 'queued', 'processing']);
 const TERMINAL_JOB_STATUSES = new Set<JobStatus>(['succeeded', 'failed', 'canceled', 'refunded']);
+const USER_VISIBLE_JOB_FAILURE_MESSAGE = '由于网络波动，连接至模型失败，请稍后再试';
 const EMPTY_PRODUCTS: ProductsResponse = { credit_products: [], subscription_products: [] };
+const EMPTY_ANNOUNCEMENTS: AnnouncementGroups = { modal: [], silent: [] };
+const SAFE_IMAGE_DATA_URL_PATTERN = /^data:image\/(?:png|jpe?g|webp|gif);base64,[a-z0-9+/=\s]+$/i;
+const SAFE_MARKDOWN_URL_PATTERN = /^(https?:\/\/|\/|\.\/|\.\.\/|#)/i;
+const ANNOUNCEMENT_SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    src: [...(defaultSchema.protocols?.src ?? []), 'data'],
+  },
+};
+
+function sanitizeMarkdownUrl(url: string) {
+  const trimmed = url.trim();
+  if (SAFE_IMAGE_DATA_URL_PATTERN.test(trimmed)) return trimmed;
+  if (SAFE_MARKDOWN_URL_PATTERN.test(trimmed)) return trimmed;
+  return '';
+}
+
+function extractHtmlAttribute(tag: string, name: string) {
+  const match = tag.match(new RegExp(`${name}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
+  return match?.[2] ?? match?.[3] ?? match?.[4] ?? '';
+}
+
+function normalizeAnnouncementMarkdown(content: string) {
+  return content
+    .replace(/<img\b[^>]*>/gi, (tag) => {
+      const src = sanitizeMarkdownUrl(extractHtmlAttribute(tag, 'src'));
+      if (!src) return '';
+      const alt = extractHtmlAttribute(tag, 'alt').replace(/[\[\]\n\r]/g, ' ').trim();
+      return `\n\n![${alt || '公告图片'}](${src})\n\n`;
+    })
+    .replace(/<\/?(?:div|p|span|section|figure|figcaption)\b[^>]*>/gi, '\n');
+}
+
+function AnnouncementMarkdown({ content }: { content: string }) {
+  return (
+    <div className="announcement-markdown">
+      <ReactMarkdown
+        components={{
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noopener noreferrer">
+              {children}
+            </a>
+          ),
+        }}
+        rehypePlugins={[[rehypeSanitize, ANNOUNCEMENT_SANITIZE_SCHEMA]]}
+        remarkPlugins={[remarkGfm]}
+        urlTransform={sanitizeMarkdownUrl}
+      >
+        {normalizeAnnouncementMarkdown(content)}
+      </ReactMarkdown>
+    </div>
+  );
+}
 
 function toArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
@@ -183,6 +243,10 @@ function App() {
   const [products, setProducts] = useState<ProductsResponse>({ credit_products: [], subscription_products: [] });
   const [transactions, setTransactions] = useState<CreditTransaction[]>([]);
   const [pendingOrder, setPendingOrder] = useState<BillingOrderStatus | null>(null);
+  const [announcements, setAnnouncements] = useState<AnnouncementGroups>(EMPTY_ANNOUNCEMENTS);
+  const [activeModalAnnouncement, setActiveModalAnnouncement] = useState<Announcement | null>(null);
+  const [announcementCenterOpen, setAnnouncementCenterOpen] = useState(false);
+  const [selectedAnnouncement, setSelectedAnnouncement] = useState<Announcement | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -264,6 +328,41 @@ function App() {
     }
   }, []);
 
+  const loadAnnouncements = useCallback(async () => {
+    if (!authStorage.getAccessToken()) {
+      setAnnouncements(EMPTY_ANNOUNCEMENTS);
+      setActiveModalAnnouncement(null);
+      return;
+    }
+    try {
+      const data = await api.activeAnnouncements();
+      const nextAnnouncements = {
+        modal: toArray<Announcement>(data?.modal),
+        silent: toArray<Announcement>(data?.silent),
+      };
+      setAnnouncements(nextAnnouncements);
+      setActiveModalAnnouncement((current) => {
+        if (current && nextAnnouncements.modal.some((item) => item.id === current.id && !item.read)) return current;
+        return nextAnnouncements.modal.find((item) => !item.read) ?? null;
+      });
+    } catch {
+      setAnnouncements(EMPTY_ANNOUNCEMENTS);
+      setActiveModalAnnouncement(null);
+    }
+  }, []);
+
+  const markAnnouncementRead = useCallback(async (announcement: Announcement) => {
+    try {
+      await api.markAnnouncementRead(announcement.id);
+      setAnnouncements((current) => ({
+        modal: current.modal.map((item) => (item.id === announcement.id ? { ...item, read: true } : item)),
+        silent: current.silent.map((item) => (item.id === announcement.id ? { ...item, read: true } : item)),
+      }));
+    } catch (error) {
+      showToast(errorMessage(error));
+    }
+  }, [showToast]);
+
   useEffect(() => {
     refreshMe();
     loadBilling();
@@ -274,8 +373,12 @@ function App() {
     if (user) {
       loadJobs();
       loadBilling();
+      loadAnnouncements();
+    } else {
+      setAnnouncements(EMPTY_ANNOUNCEMENTS);
+      setActiveModalAnnouncement(null);
     }
-  }, [loadBilling, loadJobs, user]);
+  }, [loadAnnouncements, loadBilling, loadJobs, user]);
 
   useEffect(() => {
     if (!user || !authStorage.getAccessToken()) return;
@@ -386,6 +489,10 @@ function App() {
     setCurrentJob(null);
     setActiveGenerationJobId(null);
     setTrackedJobIds([]);
+    setAnnouncements(EMPTY_ANNOUNCEMENTS);
+    setActiveModalAnnouncement(null);
+    setAnnouncementCenterOpen(false);
+    setSelectedAnnouncement(null);
     showToast('已退出登录');
   };
 
@@ -406,6 +513,9 @@ function App() {
     currentOutputAssets.find((asset: JobAsset) => asset.asset_id) || currentOutputAssets[0];
   const activePreviewOutput = currentJob?.status === 'succeeded' ? latestOutput : null;
   const safeJobs = toArray<JobModel>(jobs);
+  const unreadAnnouncementCount = [...toArray<Announcement>(announcements.modal), ...toArray<Announcement>(announcements.silent)]
+    .filter((item) => !item.read)
+    .length;
   const recentImages = safeJobs
     .flatMap((job: JobModel) => toArray<JobAsset>(job.output_assets))
     .filter((asset: JobAsset) => Boolean(asset?.asset_id))
@@ -487,8 +597,17 @@ function App() {
                 <Plus size={16} />
               </span>
             </button>
-            <button className="icon-button" type="button" title="通知">
+            <button
+              className={`icon-button announcement-button ${unreadAnnouncementCount > 0 ? 'has-unread' : ''}`}
+              onClick={() => {
+                if (!requireLogin()) return;
+                setAnnouncementCenterOpen(true);
+              }}
+              type="button"
+              title="公告"
+            >
               <Bell size={21} />
+              {unreadAnnouncementCount > 0 && <span className="announcement-badge">{unreadAnnouncementCount}</span>}
             </button>
             {user ? (
               <button className="avatar-button" onClick={() => setActivePage('profile')} type="button">
@@ -589,6 +708,30 @@ function App() {
           showToast={showToast}
         />
       )}
+      {activeModalAnnouncement && (
+        <AnnouncementModal
+          announcement={activeModalAnnouncement}
+          primaryLabel="我知道了"
+          onClose={() => {
+            void markAnnouncementRead(activeModalAnnouncement);
+            setActiveModalAnnouncement(null);
+          }}
+        />
+      )}
+      {announcementCenterOpen && (
+        <AnnouncementCenter
+          announcements={announcements}
+          onClose={() => {
+            setAnnouncementCenterOpen(false);
+            setSelectedAnnouncement(null);
+          }}
+          onOpenAnnouncement={(announcement) => {
+            setSelectedAnnouncement(announcement);
+            if (!announcement.read) void markAnnouncementRead(announcement);
+          }}
+          selectedAnnouncement={selectedAnnouncement}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
@@ -597,6 +740,91 @@ function App() {
 function displayJobType(job: JobModel): string {
   const featureKey = job.metadata?.feature_key;
   return jobTypeLabel(typeof featureKey === 'string' ? featureKey : job.type);
+}
+
+function AnnouncementModal({
+  announcement,
+  primaryLabel,
+  onClose,
+}: {
+  announcement: Announcement;
+  primaryLabel: string;
+  onClose: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="announcement-modal" role="dialog" aria-modal="true" aria-labelledby="announcement-modal-title">
+        <button className="modal-close" onClick={onClose} type="button">
+          x
+        </button>
+        {announcement.cover_url && <img className="announcement-cover" src={announcement.cover_url} alt="" />}
+        <div className="announcement-modal-header">
+          <span>{announcement.display_type === 'modal' ? '弹窗公告' : '公告'}</span>
+          <h2 id="announcement-modal-title">{announcement.title}</h2>
+          {announcement.published_at && <time>{formatDateTime(announcement.published_at)}</time>}
+        </div>
+        <AnnouncementMarkdown content={announcement.content} />
+        <div className="announcement-modal-actions">
+          <button className="primary" onClick={onClose} type="button">
+            {primaryLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AnnouncementCenter({
+  announcements,
+  selectedAnnouncement,
+  onClose,
+  onOpenAnnouncement,
+}: {
+  announcements: AnnouncementGroups;
+  selectedAnnouncement: Announcement | null;
+  onClose: () => void;
+  onOpenAnnouncement: (announcement: Announcement) => void;
+}) {
+  const items = [...toArray<Announcement>(announcements.silent), ...toArray<Announcement>(announcements.modal)];
+  return (
+    <div className="modal-backdrop">
+      <div className="announcement-center" role="dialog" aria-modal="true" aria-labelledby="announcement-center-title">
+        <button className="modal-close" onClick={onClose} type="button">
+          x
+        </button>
+        <div className="announcement-center-list">
+          <h2 id="announcement-center-title">公告</h2>
+          {items.length === 0 && <p className="muted">暂无公告。</p>}
+          {items.map((announcement) => (
+            <button
+              className={`announcement-list-item ${selectedAnnouncement?.id === announcement.id ? 'active' : ''}`}
+              key={announcement.id}
+              onClick={() => onOpenAnnouncement(announcement)}
+              type="button"
+            >
+              <span>
+                {announcement.title}
+                {!announcement.read && <b>未读</b>}
+              </span>
+              <small>{announcement.published_at ? formatDateTime(announcement.published_at) : '未设置发布时间'}</small>
+            </button>
+          ))}
+        </div>
+        <div className="announcement-center-detail">
+          {selectedAnnouncement ? (
+            <>
+              {selectedAnnouncement.cover_url && <img className="announcement-cover" src={selectedAnnouncement.cover_url} alt="" />}
+              <h2>{selectedAnnouncement.title}</h2>
+              {selectedAnnouncement.published_at && <time>{formatDateTime(selectedAnnouncement.published_at)}</time>}
+              <AnnouncementMarkdown content={selectedAnnouncement.content} />
+            </>
+          ) : (
+            <div className="announcement-empty-detail">选择一条公告查看详情</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 interface CreatePageProps {
@@ -2425,9 +2653,8 @@ function errorMessage(error: unknown): string {
 }
 
 function jobFailureMessage(job: Pick<JobModel, 'error_code' | 'error_message'>): string {
-  if (job.error_code === 'OPENAI_TIMEOUT') return '模型响应超时，本次消耗会自动退回，请稍后再试';
-  if (job.error_code === 'JOB_TASK_TIMEOUT') return '生成任务超时，本次消耗会自动退回，请稍后再试';
-  return job.error_message || '生成失败';
+  void job;
+  return USER_VISIBLE_JOB_FAILURE_MESSAGE;
 }
 
 async function createMaskFile(strokes: MaskStroke[], width: number, height: number): Promise<File> {

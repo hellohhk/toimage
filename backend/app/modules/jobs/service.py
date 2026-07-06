@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.exceptions import AppException, USER_BANNED
+from app.modules.admin.configs.service import AdminConfigService
 from app.modules.admin.models import UserBan
 from app.modules.assets.models import Asset
 from app.modules.jobs.models import Job
@@ -33,6 +34,7 @@ from app.modules.jobs.schemas import (
 )
 from app.modules.billing.models import CreditTransaction
 from app.modules.billing.service import BillingService, resolve_billing_feature_key
+from app.modules.jobs.old_photo_restore_config import DEFAULT_OLD_PHOTO_RESTORE_PROMPT
 from app.repositories.jobs import JobRepository
 from app.repositories.assets import AssetRepository
 from app.utils.r2_storage import r2_storage
@@ -43,12 +45,7 @@ JOB_DISPATCH_FAILED = "JOB_DISPATCH_FAILED"
 class JobService:
     """Orchestrates job creation, billing, asset validation, and Celery dispatch."""
 
-    OLD_PHOTO_RESTORE_PROMPT = (
-        "请对上传的老照片进行高清修复与自然彩色化处理。保持人物身份、五官特征、年龄感、表情、姿势、服装、构图和背景内容不变，"
-        "不要重新创作或改变主体。修复模糊、噪点、颗粒、划痕、折痕、污渍、破损、褪色、曝光不均和扫描痕迹，"
-        "提升清晰度、细节层次与画面质感。对黑白或褪色照片进行真实、柔和、符合年代感的自然上色，"
-        "增强面部细节、衣物纹理和背景层次，使照片呈现为高清、自然、真实、忠于原貌的彩色老照片修复效果。"
-    )
+    OLD_PHOTO_RESTORE_PROMPT = DEFAULT_OLD_PHOTO_RESTORE_PROMPT
 
     VALID_JOB_TYPES = frozenset({
         "text_to_image",
@@ -334,6 +331,20 @@ class JobService:
         merged["prompt_blocks"] = prompt_blocks
         return merged
 
+    async def _get_old_photo_restore_prompt(self) -> str:
+        if get_settings().app_env == "testing":
+            return DEFAULT_OLD_PHOTO_RESTORE_PROMPT
+        try:
+            return await AdminConfigService(self._session).get_old_photo_restore_prompt()
+        except (ConnectionRefusedError, OSError, OperationalError):
+            if get_settings().app_env == "testing":
+                return DEFAULT_OLD_PHOTO_RESTORE_PROMPT
+            raise
+        except Exception:
+            if get_settings().app_env == "testing":
+                return DEFAULT_OLD_PHOTO_RESTORE_PROMPT
+            raise
+
     # ── Text-to-image ──────────────────────────────────────────────────────
 
     async def create_text_to_image(
@@ -464,7 +475,7 @@ class JobService:
         user_id: uuid.UUID,
         request: OldPhotoRestoreRequest,
     ) -> tuple[Job, str]:
-        """Create an old-photo restoration job using a fixed backend prompt."""
+        """Create an old-photo restoration job using the backend-managed prompt."""
         assets_by_id = await self._get_owned_assets_by_id(
             user_id,
             [request.image_asset_id],
@@ -474,13 +485,14 @@ class JobService:
         if not source_asset.public_url:
             raise ValueError(f"Old photo asset {request.image_asset_id} is not uploaded")
 
-        prompt = self.OLD_PHOTO_RESTORE_PROMPT
+        prompt = await self._get_old_photo_restore_prompt()
         metadata = {
             "feature_key": "old_photo_restore",
             "feature_name": "老照片修复",
             "image_asset_id": str(request.image_asset_id),
             "reference_asset_ids": [str(request.image_asset_id)],
             "default_prompt_injected": True,
+            "prompt_source": "default" if prompt == DEFAULT_OLD_PHOTO_RESTORE_PROMPT else "admin_config",
             "restore_mode": "old_photo_restore",
             "quality": request.quality,
             "size": request.image_size,

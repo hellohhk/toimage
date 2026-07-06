@@ -1,0 +1,1 @@
+"""User-facing announcement module."""

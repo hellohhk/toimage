@@ -24,7 +24,7 @@ from app.modules.admin.configs.secure_schemas import (
     ZpaySecureConfigResponse,
     ZpaySecureConfigUpdateRequest,
 )
-from app.modules.admin.configs.url_utils import normalize_openai_compatible_base_url
+from app.modules.admin.configs.url_utils import normalize_grsai_base_url, normalize_openai_compatible_base_url
 from app.modules.admin.models import AdminUser, AppConfig
 from app.modules.auth.security import generate_code
 
@@ -56,6 +56,12 @@ IMAGE_MODEL_DEFAULTS = {
     "api_key_masked": "",
     "model": "gpt-image-2",
     "timeout_seconds": 240,
+    "backup_image_model_enabled": False,
+    "backup_image_model_base_url": "https://grsaiapi.com",
+    "backup_image_model_api_key_configured": False,
+    "backup_image_model_api_key_masked": "",
+    "backup_image_model_name": "gpt-image-2",
+    "backup_image_model_reply_type": "json",
 }
 
 ZPAY_DEFAULTS = {
@@ -103,6 +109,11 @@ def _default_image_model_internal() -> ImageModelInternalConfig:
         api_key="",
         model="gpt-image-2",
         timeout_seconds=240,
+        backup_image_model_enabled=False,
+        backup_image_model_base_url="https://grsaiapi.com",
+        backup_image_model_api_key="",
+        backup_image_model_name="gpt-image-2",
+        backup_image_model_reply_type="json",
     )
 
 
@@ -254,6 +265,15 @@ class AdminSecureConfigService:
             api_key=self._decrypt_or_empty(str(value.get("api_key_ciphertext", ""))),
             model=str(value.get("model", "gpt-image-2")),
             timeout_seconds=int(value.get("timeout_seconds", 240)),
+            backup_image_model_enabled=bool(value.get("backup_image_model_enabled", False)),
+            backup_image_model_base_url=normalize_grsai_base_url(
+                str(value.get("backup_image_model_base_url", "https://grsaiapi.com"))
+            ),
+            backup_image_model_api_key=self._decrypt_or_empty(
+                str(value.get("backup_image_model_api_key_ciphertext", ""))
+            ),
+            backup_image_model_name=str(value.get("backup_image_model_name", "gpt-image-2")),
+            backup_image_model_reply_type=str(value.get("backup_image_model_reply_type", "json")),
         )
 
     async def get_zpay_internal(self) -> ZpayInternalConfig:
@@ -345,6 +365,7 @@ class AdminSecureConfigService:
         data: ImageModelSecureConfigUpdateRequest,
     ) -> dict[str, object]:
         current = dict(existing.config_value or {}) if existing is not None else {}
+        fields_set = data.model_fields_set
         api_key_ciphertext = str(current.get("api_key_ciphertext", ""))
         api_key = (data.api_key or "").strip()
         if api_key:
@@ -353,6 +374,21 @@ class AdminSecureConfigService:
         elif existing is None:
             api_key_ciphertext = ""
 
+        backup_api_key_ciphertext = str(current.get("backup_image_model_api_key_ciphertext", ""))
+        backup_api_key = (data.backup_image_model_api_key or "").strip()
+        if data.backup_image_model_clear_api_key:
+            backup_api_key_ciphertext = ""
+        elif backup_api_key:
+            self._ensure_encryption_key()
+            backup_api_key_ciphertext = encrypt_config_value(backup_api_key)
+        elif existing is None:
+            backup_api_key_ciphertext = ""
+
+        def value_or_current(field_name: str, default: object) -> object:
+            if existing is None or field_name in fields_set:
+                return getattr(data, field_name)
+            return current.get(field_name, default)
+
         return {
             "enabled": data.enabled,
             "provider": data.provider,
@@ -360,6 +396,19 @@ class AdminSecureConfigService:
             "api_key_ciphertext": api_key_ciphertext,
             "model": data.model,
             "timeout_seconds": data.timeout_seconds,
+            "backup_image_model_enabled": bool(
+                value_or_current("backup_image_model_enabled", False)
+            ),
+            "backup_image_model_base_url": normalize_grsai_base_url(
+                str(value_or_current("backup_image_model_base_url", "https://grsaiapi.com"))
+            ),
+            "backup_image_model_api_key_ciphertext": backup_api_key_ciphertext,
+            "backup_image_model_name": str(
+                value_or_current("backup_image_model_name", "gpt-image-2")
+            ),
+            "backup_image_model_reply_type": str(
+                value_or_current("backup_image_model_reply_type", "json")
+            ),
         }
 
     def _build_zpay_payload(
@@ -422,6 +471,7 @@ class AdminSecureConfigService:
 
         value = config.config_value or {}
         api_key_ciphertext = str(value.get("api_key_ciphertext", ""))
+        backup_api_key_ciphertext = str(value.get("backup_image_model_api_key_ciphertext", ""))
         return ImageModelSecureConfigResponse(
             enabled=bool(value.get("enabled", False)),
             provider=str(value.get("provider", "openai_compatible")),
@@ -430,6 +480,14 @@ class AdminSecureConfigService:
             api_key_masked=self._masked_api_key(api_key_ciphertext),
             model=str(value.get("model", "gpt-image-2")),
             timeout_seconds=int(value.get("timeout_seconds", 240)),
+            backup_image_model_enabled=bool(value.get("backup_image_model_enabled", False)),
+            backup_image_model_base_url=normalize_grsai_base_url(
+                str(value.get("backup_image_model_base_url", "https://grsaiapi.com"))
+            ),
+            backup_image_model_api_key_configured=bool(backup_api_key_ciphertext),
+            backup_image_model_api_key_masked=self._masked_api_key(backup_api_key_ciphertext),
+            backup_image_model_name=str(value.get("backup_image_model_name", "gpt-image-2")),
+            backup_image_model_reply_type=str(value.get("backup_image_model_reply_type", "json")),
         )
 
     def _zpay_response(self, config: AppConfig | None) -> ZpaySecureConfigResponse:

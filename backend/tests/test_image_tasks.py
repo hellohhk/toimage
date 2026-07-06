@@ -971,3 +971,135 @@ class TestOldPhotoRestoreTask:
         assert call_kwargs["image_size"] == "1024x1024"
         mock_upload.assert_called_once()
         assert session.commit.call_count >= 2
+
+
+class TestImageFailoverTask:
+    @staticmethod
+    def _scalar_result(value):
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = value
+        return result
+
+    @patch("app.workers.image_tasks._upload_result_images")
+    @patch("app.workers.image_tasks.GrsaiImageBackupClient")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_text_to_image_uses_backup_after_retryable_primary_failure(
+        self,
+        mock_session_fn,
+        mock_primary_cls,
+        mock_backup_cls,
+        mock_upload,
+    ):
+        from app.core.exceptions import AppException
+        from app.modules.ai.openai_client import ImageResult
+        from app.workers.image_tasks import text_to_image_task
+
+        job_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        job = MagicMock()
+        job.id = job_id
+        job.user_id = user_id
+        job.type = "text_to_image"
+        job.status = "pending"
+        job.prompt = "a cat"
+        job.negative_prompt = None
+        job.aspect_ratio = "1:1"
+        job.image_size = "1024x1024"
+        job.quality = "high"
+        job.output_format = "png"
+        job.result_count = 1
+        job.extra_metadata = {"feature_key": "text_to_image"}
+
+        session = MagicMock()
+        session.execute.side_effect = [
+            self._scalar_result(job),
+            self._scalar_result(job),
+            self._scalar_result(job),
+        ]
+        mock_session_fn.return_value = session
+
+        primary = mock_primary_cls.return_value
+        primary._model = "gpt-image-2"
+        primary.generate_text_to_image.side_effect = AppException(
+            "OPENAI_TIMEOUT",
+            "server overloaded timeout",
+            504,
+        )
+        backup_result = ImageResult(
+            images=[{"bytes": b"backup", "mime_type": "image/png"}],
+            request_id="backup-task",
+            usage={"provider": "backup_grsai_gpt_image_2"},
+            elapsed_ms=88,
+            provider="backup_grsai_gpt_image_2",
+        )
+        backup = mock_backup_cls.return_value
+        backup.model = "gpt-image-2"
+        backup.generate.return_value = backup_result
+        output_asset = MagicMock()
+        output_asset.id = uuid.uuid4()
+        mock_upload.return_value = [output_asset]
+
+        result = text_to_image_task(
+            str(job_id),
+            prompt="a cat",
+            image_size="1024x1024",
+            quality="high",
+            output_format="png",
+            result_count=1,
+        )
+
+        assert result["status"] == "succeeded"
+        primary.generate_text_to_image.assert_called_once()
+        backup.generate.assert_called_once()
+        mock_upload.assert_called_once()
+        assert job.status == "succeeded"
+        assert job.openai_request_id == "backup-task"
+
+    @patch("app.workers.image_tasks.GrsaiImageBackupClient")
+    @patch("app.workers.image_tasks.OpenAIImageClient")
+    @patch("app.workers.image_tasks._get_sync_session")
+    def test_text_to_image_does_not_use_backup_for_invalid_request(
+        self,
+        mock_session_fn,
+        mock_primary_cls,
+        mock_backup_cls,
+    ):
+        from app.core.exceptions import AppException
+        from app.workers.image_tasks import text_to_image_task
+
+        job_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        job = MagicMock()
+        job.id = job_id
+        job.user_id = user_id
+        job.type = "text_to_image"
+        job.status = "pending"
+        job.prompt = "bad params"
+        job.negative_prompt = None
+        job.aspect_ratio = "1:1"
+        job.image_size = "1024x1024"
+        job.quality = "high"
+        job.output_format = "png"
+        job.result_count = 1
+        job.extra_metadata = {"feature_key": "text_to_image"}
+
+        session = MagicMock()
+        session.execute.side_effect = [
+            self._scalar_result(job),
+            self._scalar_result(job),
+        ]
+        mock_session_fn.return_value = session
+        primary = mock_primary_cls.return_value
+        primary._model = "gpt-image-2"
+        primary.generate_text_to_image.side_effect = AppException(
+            "OPENAI_INVALID_REQUEST",
+            "invalid_request_error",
+            400,
+        )
+
+        with pytest.raises(AppException) as exc_info:
+            text_to_image_task(str(job_id), prompt="bad params")
+
+        assert exc_info.value.code == "OPENAI_INVALID_REQUEST"
+        mock_backup_cls.assert_not_called()

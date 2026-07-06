@@ -76,6 +76,12 @@ class ImageModelSecureConfigUpdateRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=2048)
     model: str = Field(default="gpt-image-2", max_length=120)
     timeout_seconds: int = Field(default=240, ge=1, le=300)
+    backup_image_model_enabled: bool = False
+    backup_image_model_base_url: str = Field(default="https://grsaiapi.com", max_length=1024)
+    backup_image_model_api_key: str | None = Field(default=None, max_length=2048)
+    backup_image_model_clear_api_key: bool = False
+    backup_image_model_name: str = Field(default="gpt-image-2", max_length=120)
+    backup_image_model_reply_type: str = Field(default="json", max_length=32)
 
 
 class ImageModelSecureConfigResponse(BaseModel):
@@ -88,6 +94,12 @@ class ImageModelSecureConfigResponse(BaseModel):
     api_key_masked: str
     model: str
     timeout_seconds: int
+    backup_image_model_enabled: bool
+    backup_image_model_base_url: str
+    backup_image_model_api_key_configured: bool
+    backup_image_model_api_key_masked: str
+    backup_image_model_name: str
+    backup_image_model_reply_type: str
 
 
 class ImageModelInternalConfig(BaseModel):
@@ -99,6 +111,11 @@ class ImageModelInternalConfig(BaseModel):
     api_key: str
     model: str
     timeout_seconds: int
+    backup_image_model_enabled: bool
+    backup_image_model_base_url: str
+    backup_image_model_api_key: str
+    backup_image_model_name: str
+    backup_image_model_reply_type: str
 
 
 class ZpaySecureConfigUpdateRequest(BaseModel):

@@ -447,6 +447,71 @@ class TestUserIsolation:
         assert data["success"] is False
         assert data["error"]["code"] == "JOB_NOT_FOUND"
 
+    def test_user_get_failed_job_hides_internal_error_details(self, client, auth_a, user_a_id):
+        job_id = uuid.uuid4()
+        failed_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="text_to_image",
+            status="failed",
+        )
+        failed_job.error_code = "BACKUP_IMAGE_MODEL_API_ERROR"
+        failed_job.error_message = "Backup provider request timed out"
+        failed_job.extra_metadata = {
+            "feature_key": "text_to_image",
+            "primary_failed_reason": "OpenAI provider timed out",
+            "backup_failed_reason": "Backup provider request timed out",
+            "backup_error_code": "BACKUP_IMAGE_MODEL_API_ERROR",
+            "prompt_blocks": {"general": {"subject": "cat"}},
+        }
+
+        mock_repo = AsyncMock()
+        mock_repo.get_user_job = AsyncMock(return_value=failed_job)
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_repo):
+            response = client.get(f"/v1/jobs/{job_id}", headers=auth_a)
+
+        assert response.status_code == 200, response.json()
+        data = response.json()["data"]
+        assert data["status"] == "failed"
+        assert data["error_code"] == "MODEL_CONNECTION_FAILED"
+        assert data["error_message"] == "由于网络波动，连接至模型失败，请稍后再试"
+        assert data["metadata"] == {
+            "feature_key": "text_to_image",
+            "prompt_blocks": {"general": {"subject": "cat"}},
+        }
+
+    def test_user_list_failed_jobs_hides_internal_error_details(self, client, auth_a, user_a_id):
+        job_id = uuid.uuid4()
+        failed_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="image_to_image",
+            status="failed",
+        )
+        failed_job.error_code = "OPENAI_TIMEOUT"
+        failed_job.error_message = "Request timed out after 120 seconds"
+        failed_job.extra_metadata = {
+            "feature_key": "image_to_image",
+            "reference_asset_ids": [str(uuid.uuid4())],
+            "backup_failed_reason": "Backup provider request timed out",
+        }
+
+        mock_repo = AsyncMock()
+        mock_repo.list_user_jobs = AsyncMock(return_value=[failed_job])
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_repo):
+            response = client.get("/v1/jobs", headers=auth_a)
+
+        assert response.status_code == 200, response.json()
+        job = response.json()["data"]["jobs"][0]
+        assert job["error_code"] == "MODEL_CONNECTION_FAILED"
+        assert job["error_message"] == "由于网络波动，连接至模型失败，请稍后再试"
+        assert job["metadata"] == {
+            "feature_key": "image_to_image",
+            "reference_asset_ids": failed_job.extra_metadata["reference_asset_ids"],
+        }
+
 
 # ─── 5. Jobs — text-to-image ────────────────────────────────────────────────
 
@@ -832,6 +897,74 @@ class TestOldPhotoRestore:
         assert mock_task.delay.call_args.args[1] == [str(asset_id)]
         assert "高清修复与自然彩色化" in mock_task.delay.call_args.kwargs["prompt"]
         assert mock_task.delay.call_args.kwargs["reference_strength"] == 1.0
+
+    def test_old_photo_restore_uses_admin_configured_prompt(
+        self,
+        client,
+        auth_a,
+        user_a_id,
+    ):
+        asset_id = uuid.uuid4()
+        job_id = uuid.uuid4()
+        task_id = "task-old-photo-custom"
+        configured_prompt = "修复老照片，保留人物身份，只做清晰化和柔和上色。"
+        created_job = mock_job(
+            job_id=job_id,
+            user_id=user_a_id,
+            job_type="old_photo_restore",
+            status="queued",
+            cost=2,
+            credits_used=2,
+        )
+
+        async def create_job(**kwargs):
+            created_job.prompt = kwargs["prompt"]
+            created_job.extra_metadata = kwargs.get("metadata")
+            created_job.credits_cost = kwargs["credits_cost"]
+            created_job.credits_used = kwargs["credits_used"]
+            return created_job
+
+        mock_job_repo = AsyncMock()
+        mock_job_repo.create_job = AsyncMock(side_effect=create_job)
+        mock_job_repo.attach_asset_to_job = AsyncMock()
+        mock_job_repo.update_status = AsyncMock(return_value=created_job)
+        mock_job_repo.log_event = AsyncMock()
+
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.list_visible_by_ids = AsyncMock(
+            return_value=[
+                mock_asset(
+                    asset_id=asset_id,
+                    user_id=user_a_id,
+                    type_="reference",
+                    public_url=f"https://cdn.test/{asset_id}.png",
+                )
+            ]
+        )
+
+        with patch("app.modules.jobs.service.JobRepository", return_value=mock_job_repo), \
+             patch("app.modules.jobs.service.AssetRepository", return_value=mock_asset_repo), \
+             patch("app.modules.jobs.service.BillingService", return_value=self._billing_service()), \
+             patch(
+                 "app.modules.jobs.service.JobService._get_old_photo_restore_prompt",
+                 new_callable=AsyncMock,
+                 return_value=configured_prompt,
+             ) as mock_get_prompt, \
+             patch("app.workers.image_tasks.image_to_image_task") as mock_task:
+            mock_task.delay.return_value = MagicMock(id=task_id)
+
+            response = client.post(
+                "/v1/jobs/old-photo-restore",
+                json={"image_asset_id": str(asset_id)},
+                headers=auth_a,
+            )
+
+        assert response.status_code == 201, response.json()
+        data = response.json()["data"]
+        assert data["prompt"] == configured_prompt
+        assert data["metadata"]["prompt_source"] == "admin_config"
+        mock_get_prompt.assert_awaited_once()
+        assert mock_task.delay.call_args.kwargs["prompt"] == configured_prompt
 
     def test_old_photo_restore_rejects_missing_upload(self, client, auth_a, user_a_id):
         asset_id = uuid.uuid4()

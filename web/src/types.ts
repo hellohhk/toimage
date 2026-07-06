@@ -184,6 +184,30 @@ export interface RedeemCodeResult {
   message: string;
 }
 
+export type AnnouncementDisplayType = 'modal' | 'silent';
+
+export interface Announcement {
+  id: string;
+  title: string;
+  content: string;
+  platform: string;
+  display_type: AnnouncementDisplayType;
+  priority: number;
+  cover_url?: string | null;
+  published_at?: string | null;
+  read: boolean;
+}
+
+export interface AnnouncementGroups {
+  modal: Announcement[];
+  silent: Announcement[];
+}
+
+export interface AnnouncementReadResult {
+  id: string;
+  read: boolean;
+}
+
 export interface GeneralPromptFields {
   subject: string;
   actionState: string;

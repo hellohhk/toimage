@@ -41,6 +41,7 @@ from app.modules.jobs.image_validation import validate_brush_mask_pair
 from app.modules.assets.models import Asset
 from app.modules.billing.models import CreditWallet, Subscription
 from app.modules.feature_credit_config import feature_key_for_job_type
+from app.modules.ai.grsai_client import BACKUP_PROVIDER, GrsaiImageBackupClient, should_failover
 from app.modules.ai.openai_client import OpenAIImageClient, ImageResult
 from app.utils.r2_storage import r2_storage
 
@@ -163,6 +164,7 @@ def _model_call_payload(
     image_size: str | None,
     quality: str | None,
     result_count: int | None,
+    provider: str | None = None,
     elapsed_ms: float | None = None,
     images_count: int | None = None,
     request_id: str | None = None,
@@ -175,6 +177,8 @@ def _model_call_payload(
         "quality": quality,
         "result_count": result_count,
     }
+    if provider is not None:
+        payload["provider"] = provider
     if elapsed_ms is not None:
         payload["elapsed_ms"] = round(elapsed_ms, 1)
     if images_count is not None:
@@ -202,6 +206,161 @@ def _record_model_call_failed(
         failed_payload,
     )
     _commit(session)
+
+
+def _prompt_with_negative(prompt: str, negative_prompt: str | None = None) -> str:
+    if negative_prompt:
+        return f"{prompt}\n\nAvoid: {negative_prompt}"
+    return prompt
+
+
+def _backup_aspect_ratio(image_size: str | None, aspect_ratio: str | None) -> str:
+    return image_size or aspect_ratio or "1024x1024"
+
+
+def _load_backup_client_or_skip(
+    session: Session,
+    job_id: str,
+    primary_error: Exception,
+    log: Any,
+) -> GrsaiImageBackupClient | None:
+    try:
+        return GrsaiImageBackupClient()
+    except Exception as exc:
+        log.info(
+            "image_generation_failover_skipped",
+            provider=BACKUP_PROVIDER,
+            primary_failed_reason=_task_error_message(primary_error),
+            backup_skip_reason=_task_error_message(exc),
+            backup_error_code=_task_error_code(exc, "BACKUP_IMAGE_MODEL_UNAVAILABLE"),
+        )
+        _log_event(
+            session,
+            job_id,
+            "model_failover_skipped",
+            "Backup image model is not available",
+            {
+                "provider": BACKUP_PROVIDER,
+                "primary_failed_reason": _task_error_message(primary_error),
+                "backup_error_code": _task_error_code(exc, "BACKUP_IMAGE_MODEL_UNAVAILABLE"),
+                "backup_error_message": _task_error_message(exc),
+            },
+        )
+        _commit(session)
+        return None
+
+
+def _try_backup_generation(
+    *,
+    session: Session,
+    job_id: str,
+    log: Any,
+    primary_error: Exception,
+    backup_method: str,
+    prompt: str,
+    negative_prompt: str | None,
+    image_paths: list[str | Path] | None,
+    image_size: str | None,
+    aspect_ratio: str | None,
+    quality: str | None,
+    result_count: int,
+) -> ImageResult | None:
+    primary_failed_reason = _task_error_message(primary_error)
+    if not should_failover(primary_error):
+        log.info(
+            "image_generation_failover_not_retryable",
+            provider=BACKUP_PROVIDER,
+            primary_failed_reason=primary_failed_reason,
+        )
+        _log_event(
+            session,
+            job_id,
+            "model_failover_not_retryable",
+            primary_failed_reason,
+            {
+                "provider": BACKUP_PROVIDER,
+                "primary_error_code": _task_error_code(primary_error, "MODEL_CALL_FAILED"),
+            },
+        )
+        _commit(session)
+        return None
+
+    backup_client = _load_backup_client_or_skip(session, job_id, primary_error, log)
+    if backup_client is None:
+        return None
+
+    backup_aspect_ratio = _backup_aspect_ratio(image_size, aspect_ratio)
+    backup_payload = _model_call_payload(
+        method=backup_method,
+        model=backup_client.model,
+        image_size=backup_aspect_ratio,
+        quality=quality,
+        result_count=result_count,
+        provider=BACKUP_PROVIDER,
+    )
+    log.info(
+        "image_generation_failover_started",
+        provider=BACKUP_PROVIDER,
+        primary_failed_reason=primary_failed_reason,
+        backup_model=backup_client.model,
+    )
+    _log_event(
+        session,
+        job_id,
+        "model_failover_started",
+        "Calling backup image model",
+        {
+            **backup_payload,
+            "fallback_used": True,
+            "primary_failed_reason": primary_failed_reason,
+        },
+    )
+
+    try:
+        result = backup_client.generate(
+            prompt=_prompt_with_negative(prompt, negative_prompt),
+            image_paths=image_paths,
+            aspect_ratio=backup_aspect_ratio,
+            result_count=result_count,
+        )
+    except Exception as backup_error:
+        failed_payload = {
+            **backup_payload,
+            "fallback_used": True,
+            "primary_failed_reason": primary_failed_reason,
+        }
+        _record_model_call_failed(session, job_id, backup_error, failed_payload)
+        log.error(
+            "image_generation_failover_failed",
+            provider=BACKUP_PROVIDER,
+            primary_failed_reason=primary_failed_reason,
+            backup_failed_reason=_task_error_message(backup_error),
+            backup_error_code=_task_error_code(backup_error, "BACKUP_MODEL_CALL_FAILED"),
+        )
+        raise
+
+    log.info(
+        "image_generation_failover_succeeded",
+        provider=BACKUP_PROVIDER,
+        images_count=len(result.images),
+        elapsed_ms=round(result.elapsed_ms, 1),
+        backup_task_id=result.request_id,
+    )
+    _log_event(
+        session,
+        job_id,
+        "model_failover_succeeded",
+        f"Backup provider received {len(result.images)} images",
+        {
+            **backup_payload,
+            "fallback_used": True,
+            "primary_failed_reason": primary_failed_reason,
+            "elapsed_ms": round(result.elapsed_ms, 1),
+            "images_count": len(result.images),
+            "request_id": result.request_id,
+        },
+    )
+    return result
 
 
 def _set_status(
@@ -755,6 +914,7 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
             image_size=image_size,
             quality=quality,
             result_count=result_count,
+            provider="primary_openai_compatible",
         )
         _log_event(session, job_id, "model_call_started", "Calling image model", model_payload)
         try:
@@ -769,9 +929,34 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
             )
         except Exception as exc:
             _record_model_call_failed(session, job_id, exc, model_payload)
-            raise
+            backup_result = _try_backup_generation(
+                session=session,
+                job_id=job_id,
+                log=log,
+                primary_error=exc,
+                backup_method="generate_text_to_image",
+                prompt=kwargs.get("prompt", job.prompt),
+                negative_prompt=kwargs.get("negative_prompt", job.negative_prompt),
+                image_paths=None,
+                image_size=image_size,
+                aspect_ratio=kwargs.get("aspect_ratio", job.aspect_ratio),
+                quality=quality,
+                result_count=result_count,
+            )
+            if backup_result is None:
+                raise
+            result = backup_result
+            model_payload = _model_call_payload(
+                method="generate_text_to_image",
+                model=BACKUP_PROVIDER,
+                image_size=image_size,
+                quality=quality,
+                result_count=result_count,
+                provider=BACKUP_PROVIDER,
+            )
         log.info(
-            "openai_completed",
+            "image_generation_completed",
+            provider=result.provider,
             images_count=len(result.images),
             elapsed_ms=round(result.elapsed_ms, 1),
             openai_request_id=result.request_id,
@@ -783,10 +968,11 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
             f"Received {len(result.images)} images",
             _model_call_payload(
                 method="generate_text_to_image",
-                model=getattr(client, "_model", job.model_name),
+                model=(getattr(client, "_model", job.model_name) if result.provider != BACKUP_PROVIDER else BACKUP_PROVIDER),
                 image_size=image_size,
                 quality=quality,
                 result_count=result_count,
+                provider=result.provider,
                 elapsed_ms=result.elapsed_ms,
                 images_count=len(result.images),
                 request_id=result.request_id,
@@ -795,6 +981,7 @@ def text_to_image_task(self, job_id: str, **kwargs: Any) -> dict:
         _log_event(session, job_id, "openai_called", f"Received {len(result.images)} images", {
             "request_id": result.request_id,
             "usage": result.usage,
+            "provider": result.provider,
         })
         active_job = _reload_job_if_active(session, job_id, log)
         if active_job is None:
@@ -918,6 +1105,7 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
                 image_size=image_size,
                 quality=quality,
                 result_count=result_count,
+                provider="primary_openai_compatible",
             )
             _log_event(session, job_id, "model_call_started", "Calling image model", model_payload)
             try:
@@ -932,14 +1120,39 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
                 )
             except Exception as exc:
                 _record_model_call_failed(session, job_id, exc, model_payload)
-                raise
+                backup_result = _try_backup_generation(
+                    session=session,
+                    job_id=job_id,
+                    log=log,
+                    primary_error=exc,
+                    backup_method="generate_image_to_image",
+                    prompt=kwargs.get("prompt", job.prompt),
+                    negative_prompt=None,
+                    image_paths=[str(path) for path in ref_paths],
+                    image_size=image_size,
+                    aspect_ratio=kwargs.get("aspect_ratio", job.aspect_ratio),
+                    quality=quality,
+                    result_count=result_count,
+                )
+                if backup_result is None:
+                    raise
+                result_img = backup_result
+                model_payload = _model_call_payload(
+                    method="generate_image_to_image",
+                    model=BACKUP_PROVIDER,
+                    image_size=image_size,
+                    quality=quality,
+                    result_count=result_count,
+                    provider=BACKUP_PROVIDER,
+                )
         finally:
             for ref_path in ref_paths:
                 if ref_path.exists():
                     ref_path.unlink()
 
         log.info(
-            "openai_completed",
+            "image_generation_completed",
+            provider=result_img.provider,
             images_count=len(result_img.images),
             elapsed_ms=round(result_img.elapsed_ms, 1),
             openai_request_id=result_img.request_id,
@@ -951,16 +1164,23 @@ def image_to_image_task(self, job_id: str, reference_asset_ids: str | list[str],
             f"Received {len(result_img.images)} images",
             _model_call_payload(
                 method="generate_image_to_image",
-                model=getattr(client, "_model", job.model_name),
+                model=(getattr(client, "_model", job.model_name) if result_img.provider != BACKUP_PROVIDER else BACKUP_PROVIDER),
                 image_size=image_size,
                 quality=quality,
                 result_count=result_count,
+                provider=result_img.provider,
                 elapsed_ms=result_img.elapsed_ms,
                 images_count=len(result_img.images),
                 request_id=result_img.request_id,
             ),
         )
-        _log_event(session, job_id, "openai_called", f"Received {len(result_img.images)} images")
+        _log_event(
+            session,
+            job_id,
+            "openai_called",
+            f"Received {len(result_img.images)} images",
+            {"provider": result_img.provider, "request_id": result_img.request_id, "usage": result_img.usage},
+        )
         active_job = _reload_job_if_active(session, job_id, log)
         if active_job is None:
             _commit(session)

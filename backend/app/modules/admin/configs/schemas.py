@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _admin_config_config = ConfigDict(extra="forbid")
 
@@ -30,6 +30,28 @@ class AccountCreationConfigResponse(BaseModel):
     model_config = _admin_config_config
 
     initial_credits: int
+
+
+class OldPhotoRestoreConfigUpdateRequest(BaseModel):
+    model_config = _admin_config_config
+
+    prompt: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("prompt")
+    @classmethod
+    def prompt_must_not_be_blank(cls, value: str) -> str:
+        prompt = value.strip()
+        if not prompt:
+            raise ValueError("Prompt must not be blank")
+        return prompt
+
+
+class OldPhotoRestoreConfigResponse(BaseModel):
+    model_config = _admin_config_config
+
+    prompt: str
+    default_prompt: str
+    is_default: bool
 
 
 class Pagination(BaseModel):

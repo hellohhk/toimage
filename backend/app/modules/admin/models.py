@@ -232,8 +232,14 @@ class AppAnnouncement(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(Text, nullable=False, default="all", server_default="all")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    display_type: Mapped[str] = mapped_column(Text, nullable=False, default="silent", server_default="silent")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="published", server_default="published")
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True,
     )
@@ -248,6 +254,10 @@ class AppAnnouncement(Base):
     __table_args__ = (
         SA_Index("idx_app_announcements_platform", "platform"),
         SA_Index("idx_app_announcements_enabled", "enabled"),
+        SA_Index("idx_app_announcements_display_type", "display_type"),
+        SA_Index("idx_app_announcements_status", "status"),
+        SA_Index("idx_app_announcements_published_at", "published_at"),
+        SA_Index("idx_app_announcements_priority", "priority"),
         SA_Index("idx_app_announcements_start_end", "start_at", "end_at"),
         SA_Index("idx_app_announcements_created_by", "created_by"),
     )
@@ -256,6 +266,35 @@ class AppAnnouncement(Base):
 
     def __repr__(self) -> str:
         return f"<AppAnnouncement {self.title}>"
+
+
+class AnnouncementRead(Base):
+    """Per-user announcement read receipt."""
+
+    __tablename__ = "announcement_reads"
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
+    announcement_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("app_announcements.id", ondelete="CASCADE"), nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    read_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("announcement_id", "user_id", name="announcement_reads_announcement_user_unique"),
+        SA_Index("idx_announcement_reads_user_id", "user_id"),
+        SA_Index("idx_announcement_reads_announcement_id", "announcement_id"),
+    )
+
+    announcement: Mapped[AppAnnouncement] = relationship("AppAnnouncement")
+    user: Mapped["User"] = relationship("User")
+
+    def __repr__(self) -> str:
+        return f"<AnnouncementRead announcement={self.announcement_id} user={self.user_id}>"
 
 
 class UserBan(Base):

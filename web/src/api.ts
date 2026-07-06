@@ -1,5 +1,7 @@
 import type {
   AuthSession,
+  AnnouncementGroups,
+  AnnouncementReadResult,
   BillingOrderStatus,
   Entitlements,
   FeatureCreditConfig,
@@ -291,6 +293,17 @@ export const api = {
     return request<RedeemCodeResult>('/redeem-codes/redeem', {
       method: 'POST',
       body: { code },
+    });
+  },
+  activeAnnouncements() {
+    return request<AnnouncementGroups>('/announcements/active');
+  },
+  unreadAnnouncements() {
+    return request<AnnouncementGroups>('/announcements/unread');
+  },
+  markAnnouncementRead(announcementId: string) {
+    return request<AnnouncementReadResult>(`/announcements/${announcementId}/read`, {
+      method: 'POST',
     });
   },
   async downloadAsset(assetId: string): Promise<Blob> {

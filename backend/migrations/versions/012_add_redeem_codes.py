@@ -1,7 +1,7 @@
 """add redeem codes
 
 Revision ID: 012_add_redeem_codes
-Revises: 011_add_old_photo_restore_job_type
+Revises: 011_old_photo_restore
 Create Date: 2026-06-21
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "012_add_redeem_codes"
-down_revision: Union[str, None] = "011_add_old_photo_restore_job_type"
+down_revision: Union[str, None] = "011_old_photo_restore"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

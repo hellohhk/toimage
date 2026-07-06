@@ -15,6 +15,7 @@ from app.core.responses import success
 from app.modules.auth.router import router as auth_router
 from app.modules.users.router import router as users_router
 from app.modules.assets.router import router as assets_router
+from app.modules.announcements.router import router as announcements_router
 from app.modules.jobs.router import router as jobs_router
 from app.modules.billing.router import router as billing_router
 from app.modules.dashboard.router import router as dashboard_router
@@ -62,6 +63,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(assets_router)
+    app.include_router(announcements_router)
     app.include_router(jobs_router)
     app.include_router(billing_router)
     app.include_router(dashboard_router)

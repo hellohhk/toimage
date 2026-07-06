@@ -43,7 +43,7 @@ export default function App() {
   if (isRestoring) {
     return (
       <div className="app-loading">
-        <Spin size="large" tip="正在恢复登录状态" />
+        <Spin size="large" description="正在恢复登录状态" />
       </div>
     );
   }

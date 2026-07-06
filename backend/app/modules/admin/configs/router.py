@@ -7,6 +7,7 @@ from app.modules.admin.configs.schemas import (
     AccountCreationConfigUpdateRequest,
     AdminConfigListFilter,
     AdminConfigUpdateRequest,
+    OldPhotoRestoreConfigUpdateRequest,
 )
 from app.modules.admin.configs.secure_schemas import (
     ImageModelSecureConfigUpdateRequest,
@@ -153,6 +154,30 @@ async def update_account_creation_config(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     result = await AdminConfigService(session).update_account_creation_config(
+        data=data,
+        admin=current_admin,
+        request=request,
+    )
+    return success(result.model_dump())
+
+
+@router.get("/old-photo-restore")
+async def get_old_photo_restore_config(
+    _current_admin: AdminUser = Depends(require_admin_permission("configs:view")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    result = await AdminConfigService(session).get_old_photo_restore_config()
+    return success(result.model_dump())
+
+
+@router.put("/old-photo-restore")
+async def update_old_photo_restore_config(
+    data: OldPhotoRestoreConfigUpdateRequest,
+    request: Request,
+    current_admin: AdminUser = Depends(require_admin_permission("configs:update")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    result = await AdminConfigService(session).update_old_photo_restore_config(
         data=data,
         admin=current_admin,
         request=request,

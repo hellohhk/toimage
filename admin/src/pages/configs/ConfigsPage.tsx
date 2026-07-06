@@ -26,6 +26,7 @@ import {
   type ConfigListParams,
   type ConfigPayload,
   type ImageModelConfigPayload,
+  type OldPhotoRestoreConfigPayload,
   type SmtpConfigPayload,
   type ZpayConfigPayload,
 } from '../../services/configs';
@@ -44,13 +45,20 @@ type ConfigFormValues = {
 
 type AccountCreationFormValues = AccountCreationConfigPayload;
 
+type OldPhotoRestoreFormValues = Pick<OldPhotoRestoreConfigPayload, 'prompt'>;
+
 type SmtpFormValues = Omit<SmtpConfigPayload, 'password_configured' | 'password_masked'> & {
   password?: string;
   test_email?: string;
 };
 
-type ImageModelFormValues = Omit<ImageModelConfigPayload, 'api_key_configured' | 'api_key_masked'> & {
+type ImageModelFormValues = Omit<
+  ImageModelConfigPayload,
+  'api_key_configured' | 'api_key_masked' | 'backup_image_model_api_key_configured' | 'backup_image_model_api_key_masked'
+> & {
   api_key?: string;
+  backup_image_model_api_key?: string;
+  backup_image_model_clear_api_key?: boolean;
 };
 
 type ZpayFormValues = Omit<ZpayConfigPayload, 'key_configured' | 'key_masked' | 'supported_pay_types'> & {
@@ -74,6 +82,7 @@ export default function ConfigsPage() {
         items={[
           { key: 'general', label: '通用配置', children: <GeneralConfigs /> },
           { key: 'account-creation', label: '账号创建', children: <AccountCreationConfigPanel /> },
+          { key: 'old-photo-restore', label: '老照片修复', children: <OldPhotoRestoreConfigPanel /> },
           { key: 'smtp', label: 'SMTP', children: <SmtpConfigPanel /> },
           { key: 'image-model', label: '图像模型', children: <ImageModelConfigPanel /> },
           { key: 'zpay', label: 'Zpay 易支付', children: <ZpayConfigPanel /> },
@@ -138,6 +147,80 @@ function AccountCreationConfigPanel() {
         <Permission permission="configs:update">
           <Button type="primary" loading={submitting} onClick={submit}>保存账号创建配置</Button>
         </Permission>
+      </Space>
+    </Form>
+  );
+}
+
+function OldPhotoRestoreConfigPanel() {
+  const [form] = Form.useForm<OldPhotoRestoreFormValues>();
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [defaultPrompt, setDefaultPrompt] = useState('');
+  const [usingDefault, setUsingDefault] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await configsService.getOldPhotoRestore();
+      setDefaultPrompt(data.default_prompt);
+      setUsingDefault(data.is_default);
+      form.setFieldsValue({ prompt: data.prompt });
+    } finally {
+      setLoading(false);
+    }
+  }, [form]);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      void load();
+    });
+  }, [load]);
+
+  const submit = async () => {
+    const values = await form.validateFields();
+    setSubmitting(true);
+    try {
+      await configsService.updateOldPhotoRestore({
+        prompt: values.prompt.trim(),
+      });
+      message.success('老照片修复提示词已保存');
+      await load();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Form<OldPhotoRestoreFormValues> form={form} layout="vertical" disabled={loading} className="config-secure-form">
+      <Alert
+        type="info"
+        showIcon
+        message="该提示词由后端创建老照片修复任务时自动注入，用户端不需要也不能传入提示词。"
+        className="config-secure-alert"
+      />
+      <Form.Item
+        label="修复提示词"
+        name="prompt"
+        rules={[
+          { required: true, whitespace: true, message: '请输入老照片修复提示词' },
+          { max: 4000, message: '提示词最多 4000 个字符' },
+        ]}
+      >
+        <Input.TextArea rows={10} showCount maxLength={4000} />
+      </Form.Item>
+      <Space wrap>
+        <Permission permission="configs:update">
+          <Button type="primary" loading={submitting} onClick={submit}>保存老照片修复提示词</Button>
+        </Permission>
+        <Button
+          onClick={() => {
+            form.setFieldsValue({ prompt: defaultPrompt });
+          }}
+        >
+          恢复默认内容
+        </Button>
+        <Tag color={usingDefault ? 'default' : 'blue'}>{usingDefault ? '当前使用默认提示词' : '当前使用自定义提示词'}</Tag>
       </Space>
     </Form>
   );
@@ -471,13 +554,24 @@ function ImageModelConfigPanel() {
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [apiKeyStatus, setApiKeyStatus] = useState('');
+  const [backupApiKeyStatus, setBackupApiKeyStatus] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = await configsService.getImageModel();
       setApiKeyStatus(data.api_key_configured ? data.api_key_masked || 'configured' : 'not configured');
-      form.setFieldsValue({ ...data, api_key: '' });
+      setBackupApiKeyStatus(
+        data.backup_image_model_api_key_configured
+          ? data.backup_image_model_api_key_masked || 'configured'
+          : 'not configured',
+      );
+      form.setFieldsValue({
+        ...data,
+        api_key: '',
+        backup_image_model_api_key: '',
+        backup_image_model_clear_api_key: false,
+      });
     } finally {
       setLoading(false);
     }
@@ -500,6 +594,14 @@ function ImageModelConfigPanel() {
         api_key: values.api_key?.trim() || undefined,
         model: values.model,
         timeout_seconds: values.timeout_seconds,
+        backup_image_model_enabled: values.backup_image_model_enabled,
+        backup_image_model_base_url: values.backup_image_model_base_url,
+        backup_image_model_api_key: values.backup_image_model_clear_api_key
+          ? undefined
+          : values.backup_image_model_api_key?.trim() || undefined,
+        backup_image_model_clear_api_key: Boolean(values.backup_image_model_clear_api_key),
+        backup_image_model_name: values.backup_image_model_name,
+        backup_image_model_reply_type: values.backup_image_model_reply_type,
       });
       message.success('图像模型配置已保存');
       await load();
@@ -541,6 +643,45 @@ function ImageModelConfigPanel() {
           <InputNumber min={1} max={300} className="config-input-number" />
         </Form.Item>
       </Space>
+      <Typography.Title level={5}>备用生图线路</Typography.Title>
+      <Alert
+        type="warning"
+        showIcon
+        message="备用线路只会在主线路发生可重试失败时自动使用，普通用户不能选择或传入这些配置。"
+        className="config-secure-alert"
+      />
+      <Form.Item label="启用备用线路" name="backup_image_model_enabled" valuePropName="checked">
+        <Switch />
+      </Form.Item>
+      <Form.Item
+        label="备用 Base URL"
+        name="backup_image_model_base_url"
+        rules={[{ required: true, message: '请输入备用 base URL' }]}
+      >
+        <Input placeholder="https://grsaiapi.com" />
+      </Form.Item>
+      <Form.Item label={`备用 API Key (${backupApiKeyStatus})`} name="backup_image_model_api_key">
+        <Input.Password placeholder="留空表示保留当前备用 Key" autoComplete="new-password" />
+      </Form.Item>
+      <Form.Item label="清空备用 API Key" name="backup_image_model_clear_api_key" valuePropName="checked">
+        <Switch />
+      </Form.Item>
+      <Space size={16} wrap className="full-width">
+        <Form.Item
+          label="Backup model"
+          name="backup_image_model_name"
+          rules={[{ required: true, message: '请输入备用模型名' }]}
+        >
+          <Input className="config-input-wide" placeholder="gpt-image-2" />
+        </Form.Item>
+        <Form.Item
+          label="Reply type"
+          name="backup_image_model_reply_type"
+          rules={[{ required: true, message: '请输入 reply type' }]}
+        >
+          <Input className="config-input-number" placeholder="json" />
+        </Form.Item>
+      </Space>
       <Space>
         <Permission permission="configs:update">
           <Button type="primary" loading={submitting} onClick={submit}>保存图像模型</Button>
@@ -549,6 +690,7 @@ function ImageModelConfigPanel() {
           <Button onClick={test}>检查配置</Button>
         </Permission>
         <Tag>{apiKeyStatus}</Tag>
+        <Tag>{backupApiKeyStatus}</Tag>
       </Space>
     </Form>
   );

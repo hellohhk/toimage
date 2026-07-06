@@ -125,3 +125,22 @@ def require_admin_permission(permission_code: str) -> Callable[..., AdminUser]:
         return admin
 
     return dependency
+
+
+def require_admin_any_permission(permission_codes: set[str] | list[str] | tuple[str, ...]) -> Callable[..., AdminUser]:
+    required = set(permission_codes)
+
+    async def dependency(
+        admin: AdminUser = Depends(get_current_admin),
+        session: AsyncSession = Depends(get_session),
+    ) -> AdminUser:
+        if _is_super_admin(admin):
+            return admin
+
+        permissions = await get_admin_permissions(admin.id, session)
+        if not required.intersection(permissions):
+            raise admin_forbidden()
+
+        return admin
+
+    return dependency

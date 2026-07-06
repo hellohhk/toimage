@@ -44,6 +44,16 @@ export interface AccountCreationConfigUpdatePayload {
   initial_credits: number;
 }
 
+export interface OldPhotoRestoreConfigPayload {
+  prompt: string;
+  default_prompt: string;
+  is_default: boolean;
+}
+
+export interface OldPhotoRestoreConfigUpdatePayload {
+  prompt: string;
+}
+
 export interface SmtpConfigPayload {
   enabled: boolean;
   host: string;
@@ -85,6 +95,12 @@ export interface ImageModelConfigPayload {
   api_key_masked: string;
   model: string;
   timeout_seconds: number;
+  backup_image_model_enabled: boolean;
+  backup_image_model_base_url: string;
+  backup_image_model_api_key_configured: boolean;
+  backup_image_model_api_key_masked: string;
+  backup_image_model_name: string;
+  backup_image_model_reply_type: string;
 }
 
 export interface ImageModelConfigUpdatePayload {
@@ -94,6 +110,12 @@ export interface ImageModelConfigUpdatePayload {
   api_key?: string | null;
   model: string;
   timeout_seconds: number;
+  backup_image_model_enabled: boolean;
+  backup_image_model_base_url: string;
+  backup_image_model_api_key?: string | null;
+  backup_image_model_clear_api_key?: boolean;
+  backup_image_model_name: string;
+  backup_image_model_reply_type: string;
 }
 
 export interface ZpayConfigPayload {
@@ -158,4 +180,8 @@ export const configsService = {
     request<AccountCreationConfigPayload>({ method: 'GET', url: '/configs/account-creation' }),
   updateAccountCreation: (data: AccountCreationConfigUpdatePayload) =>
     request<AccountCreationConfigPayload>({ method: 'PUT', url: '/configs/account-creation', data }),
+  getOldPhotoRestore: () =>
+    request<OldPhotoRestoreConfigPayload>({ method: 'GET', url: '/configs/old-photo-restore' }),
+  updateOldPhotoRestore: (data: OldPhotoRestoreConfigUpdatePayload) =>
+    request<OldPhotoRestoreConfigPayload>({ method: 'PUT', url: '/configs/old-photo-restore', data }),
 };

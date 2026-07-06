@@ -1,6 +1,6 @@
 """add old photo restore job type
 
-Revision ID: 011_add_old_photo_restore_job_type
+Revision ID: 011_old_photo_restore
 Revises: 010_feature_credit_config_ledger
 Create Date: 2026-06-21
 
@@ -9,7 +9,7 @@ from typing import Sequence, Union
 
 from alembic import op
 
-revision: str = "011_add_old_photo_restore_job_type"
+revision: str = "011_old_photo_restore"
 down_revision: Union[str, None] = "010_feature_credit_config_ledger"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
